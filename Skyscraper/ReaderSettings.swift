@@ -190,6 +190,14 @@ enum ReadingMarks {
         UserDefaults.standard.set(data, forKey: storageKey)
     }
 
+    /// 覚えているしおりの数 (設定の画面に出す)
+    static var count: Int { loadAll().count }
+
+    /// しおりを全部忘れる (設定の「Clear Reading Positions」)。読み終わりの印 (扇) も一緒に消える
+    static func removeAll() {
+        UserDefaults.standard.removeObject(forKey: storageKey)
+    }
+
     private static func loadAll() -> [String: ReadingMark] {
         guard
             let data = UserDefaults.standard.data(forKey: storageKey),

@@ -129,6 +129,13 @@ final class PrivacyManager: ObservableObject {
         flash(String(localized: "Done. Sites allowed to use plain http have been cleared."))
     }
 
+    // リーダーのしおりを全部忘れる。読み終わりの印 (扇) も一緒に消える (ReaderSettings.swift の ReadingMarks)。
+    // 表示中の紙面はそのまま。次に紙面を開いた時から頭からになる
+    func resetReadingMarks() {
+        ReadingMarks.removeAll()
+        flash(String(localized: "Done. Reading positions have been cleared."))
+    }
+
     // 一言表示を出して、数秒で消す
     private func flash(_ message: String) {
         lastClearedMessage = message

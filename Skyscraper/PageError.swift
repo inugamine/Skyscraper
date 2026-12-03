@@ -25,6 +25,7 @@ struct PageError {
         case badAddress         // そもそも開けない綴り
         case fileMissing        // file:// の行き先が無い
         case tooManyRedirects   // 回され続けた
+        case crashed            // ページを描く係 (WebContent プロセス) が続けて落ちた
         case other              // 上のどれでもない
     }
 
@@ -135,6 +136,7 @@ struct PageError {
         case .badAddress:         return "exclamationmark.triangle"
         case .fileMissing:        return "doc.questionmark"
         case .tooManyRedirects:   return "arrow.triangle.2.circlepath"
+        case .crashed:            return "exclamationmark.triangle"
         case .other:              return "exclamationmark.triangle"
         }
     }
@@ -159,6 +161,8 @@ struct PageError {
             return String(localized: "File not found")
         case .tooManyRedirects:
             return String(localized: "The site keeps redirecting")
+        case .crashed:
+            return String(localized: "This page could not be displayed")
         case .other:
             return String(localized: "The page could not be opened")
         }
@@ -184,6 +188,8 @@ struct PageError {
             return String(localized: "The file may have been moved or deleted.")
         case .tooManyRedirects:
             return String(localized: "The site sent Skyscraper back and forth too many times.")
+        case .crashed:
+            return String(localized: "The page stopped several times while it was being displayed. It may be too heavy, or it may not get along with how Skyscraper draws pages.")
         case .other:
             return String(localized: "Try again. If it keeps happening, the site is likely at fault.")
         }

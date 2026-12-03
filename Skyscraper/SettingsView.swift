@@ -629,6 +629,13 @@ struct SettingsView: View {
                         note: "Removes cookies. You will be signed out of most sites.")
             clearButton(.all,
                         note: "Removes cache, cookies and local storage.")
+
+            // リーダーのしおり (と読み終わりの扇の印) を全部忘れる。
+            // 数は描き直しの度に数え直す (消した後は「完了の一言」が出るので、その時に 0 になる)
+            actionRow("Clear Reading Positions",
+                      note: "Reader remembers where you stopped in \(ReadingMarks.count) articles. Finished marks are cleared too.") {
+                privacy.resetReadingMarks()
+            }
         }
         .padding(.bottom, 22)
 

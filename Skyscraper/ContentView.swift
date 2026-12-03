@@ -898,7 +898,7 @@ final class Tab: NSObject, ObservableObject, Identifiable {
     // 浮かぶ小窓に出しているか (FloatingWindow.swift)。
     // 立っている間、元の窓の器はこのタブの WebView を作らず札を出す
     @Published var isFloating: Bool = false
-    // リーダーモードが使えるページか (Readability の判定器による)
+    // リーダーモードが使えるページか (Preprocess.js の判定による)
     @Published var isReaderAvailable: Bool = false
     // リーダーモード表示中か。畳んだら、しおりの記録も止める
     @Published var isReaderActive: Bool = false {
@@ -915,6 +915,8 @@ final class Tab: NSObject, ObservableObject, Identifiable {
     private var readerPageKey: String?
     // 読み込み直さずに URL が変わった後の、判定のやり直しの予約
     private var readerRedetect: Task<Void, Never>?
+    // 読み込みの途中で、読めそうかを 1 秒おきに確かめる仕事 (startReaderLoadCheck)
+    private var readerLoadCheck: Task<Void, Never>?
     // リーダー表示中に、数秒おきに読んでいる位置をしおりへ記録する仕事
     private var readerProgressTask: Task<Void, Never>?
     // 文字の設定 (Aa) が変わったら、表示中の紙面を差し替える
@@ -982,6 +984,10 @@ final class Tab: NSObject, ObservableObject, Identifiable {
     // WKWebView は commit していない読み込みを覚えていないので、
     // reload() を呼んでも何も起きない (＝自前で持つしかない)
     private var failedURL: URL?
+
+    // 前にページを描く係 (WebContent プロセス) が落ちた時刻。
+    // 間もなくまた落ちたら「続けて落ちた」とみなし、読み直しを諦めて顛末書を出す
+    private var lastContentCrash: Date?
 
     // ⌘クリックされたリンクを新規タブで開くための連絡先 (TabManager が入れる)
     var openInNewTab: ((String) -> Void)?
@@ -1887,6 +1893,8 @@ final class Tab: NSObject, ObservableObject, Identifiable {
                 }
                 // ページ遷移でリーダー表示も消える。状態と判定を仕切り直し、
                 // 読み込み完了時に改めて判定する
+                // 読み込みの途中の判定は、新しいページの中身が届いた時 (didCommit) から始める
+                self.readerLoadCheck?.cancel()
                 if wv.isLoading {
                     // ページを離れたらポップアップの知らせも納める
                     if !self.blockedPopups.isEmpty { self.blockedPopups.removeAll() }
@@ -2313,7 +2321,7 @@ final class Tab: NSObject, ObservableObject, Identifiable {
         webView.evaluateJavaScript("window.__skyscraperSetMuted?.(\(isMuted));")
     }
 
-    // リーダーモードが使えるページかを判定する。(読み込み完了時に呼ぶ)
+    // リーダーモードが使えるページかを判定する。(読み込みの途中と、読み込み完了時に呼ぶ)
     // 判定器がバンドルに無い場合は detectJS が "false;" になり、
     // ボタンは永遠に出ない (静かに無効化)
     private func detectReaderAvailability() {
@@ -2336,6 +2344,22 @@ final class Tab: NSObject, ObservableObject, Identifiable {
                 }
                 // pixiv のシリーズの移動をリーダーから辿ってきたなら、行き先もそのままリーダーで開く
                 if resume, !self.isReaderActive { self.toggleReader() }
+            }
+        }
+    }
+
+    // 読み込みの途中で、本文の HTML が届いたら本のボタンを出す。広告やシェアボタンの読み込みを待たない (Mezzanine と同じ)。
+    // 新しいページの中身が届いた時 (didCommit) に始め、読み込みが終わるまで 1 秒おきに確かめる。
+    // 読めると分かったら止める。本文の HTML を読み終える前は、detectJS が「まだ」と答える。
+    // 始めるのを didCommit まで待つのは、読み込みの出だしではまだ前のページが居て、それを判定してしまうから
+    private func startReaderLoadCheck() {
+        readerLoadCheck?.cancel()
+        readerLoadCheck = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard let self, !Task.isCancelled,
+                      self.webView.isLoading, !self.isReaderAvailable else { return }
+                self.detectReaderAvailability()
             }
         }
     }
@@ -3321,6 +3345,8 @@ extension Tab: WKNavigationDelegate {
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         clearLoadError()
+        // 新しいページの中身が届き始めた。読み込みの途中でも読めそうかを確かめ始める (ReaderMode.swift)
+        startReaderLoadCheck()
         // 中身が届いた。持ち上げていたならそれは成功だ——
         // 控えと見切り役をここで畳む
         finishUpgrade()
@@ -3466,12 +3492,32 @@ extension Tab: WKNavigationDelegate {
         webView.load(URLRequest(url: failedURL))
     }
 
-    // WebContent プロセスが落ちたとき (WebKit 内部のクラッシュ) の立て直し。
-    // 放っておくとタブが白紙のままになるので、自動で読み直す
+    // WebContent プロセスが落ちたとき (WebKit 内部のクラッシュ・メモリが足りない時に OS が片付けた) の立て直し。
+    // 放っておくとタブが白紙のままになるので、自動で読み直す。
+    //
+    // ただし続けて落ちるページ (前に落ちてから 30 秒以内) は、読み直しを繰り返さずに顛末書を出す
+    // (Mezzanine と同じ)。読み直せば必ず落ちるページで、落ちる → 読み直す → 落ちる を延々と回さないため。
+    // 顛末書の「もう一度」は retryFailedLoad で、failedURL へ行き直す。
+    //
+    // 最初の読み込みの途中で落ちると webView.url がまだ空なので、そのときは打った宛先から開き直す
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         Task { @MainActor in
-            print("Tab: WebContent process crashed, reloading")
-            webView.reload()
+            let now = Date.now
+            defer { self.lastContentCrash = now }
+            let url = webView.url ?? self.failedURL ?? Tab.resolveURL(from: self.urlText)
+            if let last = self.lastContentCrash, now.timeIntervalSince(last) < 30 {
+                print("Tab: WebContent process crashed again, giving up: \(url?.absoluteString ?? "-")")
+                self.failedURL = url
+                self.loadError = PageError(kind: .crashed, url: url,
+                                           reason: "WebContent process terminated")
+                return
+            }
+            print("Tab: WebContent process crashed, reloading: \(url?.absoluteString ?? "-")")
+            if webView.url != nil {
+                webView.reload()
+            } else if let url {
+                webView.load(URLRequest(url: url))
+            }
         }
     }
 }
