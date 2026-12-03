@@ -7,23 +7,23 @@
 //  表示はアール・デコ調のオーバーレイで行う。
 //  ページ自体は裏に残したまま被せるだけなので、戻るのは剥がすだけで済む。
 //
-//  Readability の前後の手当て (掃除・日本語向けの判定・複数ページの結合・pixiv の小説) は
-//  ReaderExtract.js にある。Mezzanine の抜き出しと同じ中身。
+//  判定と抜き出しは Mezzanine の Preprocess.js を一字も変えずに使う。中に Readability 本体と、
+//  その前後の手当て (掃除・日本語向けの判定・複数ページの結合・pixiv の小説・MSN・商品の札など) が入っている。
+//  入口は ExtensionPreprocessingJS.check() (判定だけ) と ExtensionPreprocessingJS.run() (抜き出し)。
+//  Mezzanine 側を直したら、上の階の sync-reader-js.sh で写し直す (こちらでは直さない)。
 //
-//  Readability.js / Readability-readerable.js / ReaderExtract.js はバンドル同梱のリソースから
-//  読む。無ければリーダーモードは静かに無効になる (ボタンが出ないだけ)。
+//  本文に付く名前 (pagebreak・product など) は、裏のページの CSS とぶつからないよう、
+//  受け取った後で __sr- を前に付けて使う (prefixClassesJS)。
+//
+//  Preprocess.js はバンドル同梱のリソースから読む。無ければリーダーモードは静かに無効になる (ボタンが出ないだけ)。
 //
 
 import Foundation
 
 enum Reader {
 
-    // 本文抽出器 (約90KB)。ボタンが押されたときだけページに注入する
-    static let readabilityJS: String = load("Readability")
-    // 「このページはリーダー表示に向くか」の判定器 (小さいので毎ページ評価する)
-    static let readerableJS: String = load("Readability-readerable")
-    // 前後の手当て。入口は readerCheck() と readerExtract()
-    static let extractJS: String = load("ReaderExtract")
+    // 判定と抜き出し (約 200KB、Mezzanine と共通)。判定のたびと、ボタンが押されたときにページに流し込む
+    static let preprocessJS: String = load("Preprocess")
 
     // pixiv のシリーズの移動 (前の話・次の話) をリーダーから辿ったときに立てる旗 (sessionStorage の鍵)。
     // 行き先のページの判定で見つけたら、そのままリーダーで開く
@@ -49,36 +49,55 @@ enum Reader {
     }
 
     // ── 判定 ──
-    // ページ読み込み完了後 (と、読み込み直さずに URL が変わった後) に評価する。
+    // ページの中身が届いてから読み込み完了までの間 (1 秒おき)、読み込み完了後、
+    // 読み込み直さずに URL が変わった後に評価する。
     // { available, resume, active } を返す。
     //   available … アドレスバーにボタンを出すか
     //   resume    … シリーズの移動を辿ってきたので、そのままリーダーで開くか
     //   active    … 紙面が既に被さっているか (戻る・進むでキャッシュから戻ったページ)
-    static var detectJS: String {
-        guard !readerableJS.isEmpty, !extractJS.isEmpty else {
+    static let detectJS: String = {
+        guard !preprocessJS.isEmpty else {
             return "({ available: false, resume: false, active: false });"
         }
         return """
         (() => {
+            const active = !!document.getElementById('__skyscraper-reader');
+            // 本文の HTML をまだ読み終えていない (readyState が loading) うちは、本文が途中で切れているかもしれないので
+            // 「まだ読めない」と答える。広告や画像の読み込みは待たない (Mezzanine と同じ)。
+            // シリーズの移動の旗も、ここではまだ取らずに残しておく
+            if (document.readyState === 'loading') { return { available: false, resume: false, active: active }; }
             try {
-                \(readerableJS)
-                \(extractJS)
+                \(preprocessJS)
                 let resume = false;
                 try {
                     resume = sessionStorage.getItem('\(continueKey)') === '1';
                     sessionStorage.removeItem('\(continueKey)');
                 } catch (e) {}
-                const available = readerCheck();
-                const active = !!document.getElementById('__skyscraper-reader');
+                const available = ExtensionPreprocessingJS.check();
                 return { available: available, resume: resume && available, active: active };
-            } catch (e) { return { available: false, resume: false, active: false }; }
+            } catch (e) { return { available: false, resume: false, active: active }; }
         })();
         """
-    }
+    }()
+
+    // 抜き出した本文の HTML の名前 (class) すべてに __sr- を前に付ける関数 (JS)。
+    // Preprocess.js は Mezzanine の紙面 (自分だけのページ) 向けに pagebreak・product・series のような素の名前を付けるが、
+    // こちらの紙面は裏のページの上に被せるので、素の名前のままだとページの CSS が当たってしまう
+    private static let prefixClassesJS = """
+    const prefixClasses = (html) => {
+        const template = document.createElement('template');
+        template.innerHTML = html;
+        template.content.querySelectorAll('[class]').forEach((el) => {
+            const names = (el.getAttribute('class') || '').split(/\\s+/).filter(Boolean);
+            el.setAttribute('class', names.map((name) => '__sr-' + name).join(' '));
+        });
+        return template;
+    };
+    """
 
     // ── 入場 ──
     // callAsyncJavaScript で呼ぶ関数の本体 (pixiv の本文や続きのページを取りに行くので、待てる形にしてある)。
-    // Readability を注入して本文を抽出し、オーバーレイに流し込む。成功なら true を返す。
+    // Preprocess.js を流し込んで本文を抜き出し、オーバーレイに流し込む。成功なら true を返す。
     // 引数 (callAsyncJavaScript の arguments で渡す):
     //   settings … 文字の設定の CSS 変数 (ReaderSettings.cssVariables)
     //   resume   … しおりの位置 (0〜1)。0 なら頭から
@@ -92,16 +111,18 @@ enum Reader {
     // そこからどれだけ動いたかで測れば、どちらでも同じに扱える (Mezzanine と同じ式)
     // 汎用の抜き出しは document の複製に対して走らせる (Readability が解析中に DOM を壊す造りのため。本家も同じ注意書きをしている)
     static var enterBody: String {
-        guard !readabilityJS.isEmpty, !readerableJS.isEmpty, !extractJS.isEmpty else { return "return false;" }
+        guard !preprocessJS.isEmpty else { return "return false;" }
         return """
         if (document.getElementById('__skyscraper-reader')) { return true; }
         const pageKey = () => location.href.split('#')[0];
         const startedAt = pageKey();
         try {
-            \(readerableJS)
-            \(readabilityJS)
-            \(extractJS)
-            const article = await readerExtract();
+            \(preprocessJS)
+            \(prefixClassesJS)
+            // 結果は { title, byline, siteName, lang, dek, content, vertical, ... } か { error, errorCode }
+            const article = await new Promise((resolve) => {
+                ExtensionPreprocessingJS.run({ completionFunction: resolve });
+            });
             if (!article || article.error || !article.content) { return false; }
             // 取りに行っている間に別のページへ移っていたら (画面を JS で描き替えるサイト)、被せない
             if (pageKey() !== startedAt) { return false; }
@@ -128,6 +149,14 @@ enum Reader {
             title.textContent = article.title || document.title;
             column.appendChild(title);
 
+            // 見出しの下のサブタイトル (リード文)。Preprocess.js の findDek が拾った物。無ければ何も置かない
+            if (article.dek) {
+                const dek = document.createElement('p');
+                dek.className = '__sr-dek';
+                dek.textContent = article.dek;
+                column.appendChild(dek);
+            }
+
             const meta = [article.byline, article.siteName]
                 .filter(Boolean).join('  —  ');
             if (meta) {
@@ -143,7 +172,7 @@ enum Reader {
 
             const body = document.createElement('div');
             body.className = '__sr-body';
-            body.innerHTML = article.content;
+            body.appendChild(prefixClasses(article.content).content);
             column.appendChild(body);
 
             // 本文の終わりの扇。pixiv のシリーズの移動 (前の話・次の話) があれば、その手前に置く
@@ -382,6 +411,12 @@ enum Reader {
             color: \(cream); letter-spacing: 0.04em;
             margin-block: 0 12px; margin-inline: 0; font-weight: 600;
         }
+        /* 見出しの下のサブタイトル (リード文)。本文より一回り控えめに */
+        .__sr-dek {
+            margin-block: 0 16px; margin-inline: 0;
+            font-size: 0.95em; line-height: 1.7;
+            color: color-mix(in srgb, \(cream) 78%, \(ink));
+        }
         .__sr-byline {
             font-size: 13px; color: \(dim);
             letter-spacing: 0.06em; margin-block-end: 28px;
@@ -435,6 +470,42 @@ enum Reader {
         }
         .__sr-body th, .__sr-body td {
             border: 1px solid \(faint); padding: 8px 12px;
+        }
+        /* 本文に残したグラフ (Datawrapper など) と動画。列の幅いっぱいに */
+        .__sr-body iframe {
+            display: block;
+            inline-size: 100%; max-inline-size: 100%;
+            margin-block: 1.5em; border: 0;
+        }
+
+        /* ---- 商品の札 (雑誌の記事の「写真・ブランド・商品名・購入のリンク」。Preprocess.js が組み直したもの) ---- */
+        .__sr-body figure.__sr-product {
+            margin-block: 2em;
+            padding: 1.2em 1em;
+            border: 1px solid \(faint);
+            text-align: center;
+        }
+        .__sr-body .__sr-product img {
+            max-inline-size: min(100%, 14em);
+            margin-block: 0 0.8em; margin-inline: auto;
+        }
+        .__sr-body .__sr-product figcaption {
+            color: \(cream);
+            font-size: 0.9em; line-height: 1.6;
+        }
+        .__sr-product strong, .__sr-product span { display: block; }
+        .__sr-product strong {
+            font-size: 0.8em; font-weight: normal;
+            letter-spacing: 0.15em; color: \(gold);
+        }
+        .__sr-body .__sr-product .__sr-buy {
+            display: inline-block;
+            margin-block-start: 0.8em;
+            padding: 0.3em 1.2em;
+            border: 1px solid \(gold);
+            color: \(gold);
+            font-size: 0.85em; letter-spacing: 0.05em;
+            text-decoration: none;
         }
 
         /* ---- 続きのページ・pixiv の [newpage] の区切り (ページ番号を罫で挟む) ---- */

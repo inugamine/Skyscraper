@@ -157,7 +157,7 @@ POSSIBILITY OF SUCH DAMAGE.
 
 ## 2. Readability.js
 
-- 用途: リーダーモードの本文抽出（`Readability.js` / `Readability-readerable.js`）
+- 用途: リーダーモードの本文抽出（`Preprocess.js` に Mezzanine と同じ形で同梱。`Readability.js` と `Readability-readerable.js` の二つ）
 - 配布元: https://github.com/mozilla/readability （Mozilla が保守）
 - ライセンス: Apache License, Version 2.0
 
