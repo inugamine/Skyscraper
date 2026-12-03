@@ -4681,10 +4681,34 @@
     },
     "Reader remembers where you stopped in %lld articles. Finished marks are cleared too." : {
       "localizations" : {
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Reader remembers where you stopped in %lld article. Finished marks are cleared too."
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "new",
+                  "value" : "Reader remembers where you stopped in %lld articles. Finished marks are cleared too."
+                }
+              }
+            }
+          }
+        },
         "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "リーダーは %lld 件の記事で読みかけの位置を覚えています。読み終わりの印も一緒に消えます。"
+          "variations" : {
+            "plural" : {
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "リーダーは %lld 件の記事で読みかけの位置を覚えています。読み終わりの印も一緒に消えます。"
+                }
+              }
+            }
           }
         }
       }
