@@ -7,6 +7,24 @@
     <language>en</language>
 
     <item>
+      <title>Version 1.42</title>
+      <pubDate>Thu, 03 Dec 2026 21:14:06 +0900</pubDate>
+      <sparkle:version>42</sparkle:version>
+      <sparkle:shortVersionString>1.42</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>26.5</sparkle:minimumSystemVersion>
+      <description><![CDATA[
+        <h2>Skyscraper 1.42</h2>
+        <ul>
+          <li>リーダーモードの機能を改善しました。</li>
+          <li>We have improved the features of Leader Mode.</li>
+        </ul>
+      ]]></description>
+      <enclosure
+        url="https://github.com/inugamine/Skyscraper/releases/download/v1.42/Skyscraper-1.42.zip"
+        sparkle:edSignature="hoDLaXxuLg/Ko5AQM/zcD9ZJcXDjfBBe+QfKAQjNX1pl1dgmetFd3JC4i30ADFFpjuvvv5jgzgz0M9Ri29jpDg=="
+        length="13847313"
+        type="application/octet-stream" />
+    </item>    <item>
       <title>Version 1.41</title>
       <pubDate>Mon, 23 Nov 2026 17:30:56 +0900</pubDate>
       <sparkle:version>41</sparkle:version>
