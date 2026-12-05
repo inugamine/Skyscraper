@@ -19,8 +19,10 @@
 //  フェーズ3 で足したもの：
 //  ・カードのドラッグで並べ替え (新しく飾った物は先頭)
 //  ・一言メモ。切り抜いた直後の札の欄か、見る窓の下端の欄で書く
+//  ・石畳み (列ごとに上から詰める並べ方)
+//  ・アール・デコの額縁。色はカラーテーマの金から取る
 //
-//  額縁 (フェーズ3 の残り) と、PDF・AirDrop (フェーズ4) はまだ無い
+//  PDF・AirDrop (フェーズ4) はまだ無い
 //
 
 import AppKit
@@ -570,6 +572,53 @@ private struct WallDropDelegate: DropDelegate {
     }
 }
 
+// スクラップの額縁。ロビーの額縁 (LobbyFrame) を小さくした姿で、
+// 外の罫・内の淡い罫・四隅の飾り (入れ子の L 字と段々の階段、CornerOrnament) から成る。
+// 色はカラーテーマの金から取る。仕様書の「黒×金」をそのまま使うと、
+// アイボリーなど明るいテーマの中で額縁だけ浮いてしまうため (Ken の判断)
+private struct ScrapFrame: View {
+    // マウスが乗っている時は、罫と飾りを少し濃くする
+    var highlighted: Bool
+
+    private let innerInset: CGFloat = 5
+    private let corner: CGFloat = 15
+
+    var body: some View {
+        GeometryReader { geo in
+            let w = geo.size.width
+            let h = geo.size.height
+            // 飾りの中心。内の罫の角に沿わせる
+            let c = innerInset + 1 + corner / 2
+            ZStack {
+                Rectangle()
+                    .stroke(Deco.gold.opacity(highlighted ? 0.85 : 0.5), lineWidth: 1)
+                Rectangle()
+                    .stroke(Deco.faintGold.opacity(highlighted ? 1 : 0.7), lineWidth: 0.6)
+                    .padding(innerInset)
+
+                ornament(flipX: false, flipY: false).position(x: c, y: c)
+                ornament(flipX: true, flipY: false).position(x: w - c, y: c)
+                ornament(flipX: false, flipY: true).position(x: c, y: h - c)
+                ornament(flipX: true, flipY: true).position(x: w - c, y: h - c)
+            }
+        }
+        // 飾りはクリックを拾わない (カードの操作を邪魔しない)
+        .allowsHitTesting(false)
+    }
+
+    private func ornament(flipX: Bool, flipY: Bool) -> some View {
+        CornerOrnament()
+            .stroke(
+                LinearGradient(colors: [Deco.gold.opacity(highlighted ? 1 : 0.75),
+                                        Deco.gold.opacity(0.2)],
+                               startPoint: .topLeading, endPoint: .bottomTrailing),
+                lineWidth: 0.8
+            )
+            .frame(width: corner, height: corner)
+            .scaleEffect(x: flipX ? -1 : 1, y: flipY ? -1 : 1)
+    }
+}
+
 // 文字の切り抜き一枚。カード風に明朝 (セリフ) で組む
 private struct ClippingCard: View {
     let clipping: Clipping
@@ -629,11 +678,10 @@ private struct ClippingCard: View {
 
             sourceLine
         }
-        .padding(18)
+        // 額縁の内側の罫と四隅の飾りに中身が掛からないよう、少し広めに空ける
+        .padding(24)
         .background(Deco.panel)
-        .overlay(
-            Rectangle().stroke(Deco.gold.opacity(hovering ? 0.75 : 0.35), lineWidth: 1)
-        )
+        .overlay { ScrapFrame(highlighted: hovering) }
         .onHover { h in
             withAnimation(.easeOut(duration: 0.15)) { hovering = h }
         }
