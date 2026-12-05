@@ -531,6 +531,16 @@ final class SkyscraperWebView: WKWebView {
     // そこで「新しいタブで開く」を選べば、もうプライベートだ
     var openLinkInPrivate: ((URL) -> Void)?
 
+    // 右クリックの「Penthouse に飾る」の行き先 (Tab が入れる)。選んだ文字を渡す。
+    // 実体は Penthouse.swift
+    var hangInPenthouse: ((String) -> Void)?
+    // 右クリックした画像を Penthouse へ (Tab が入れる)。
+    // 画像の番地と、ページ上での位置 (CSS ピクセル) を渡す。
+    // 位置は元の画像が取れなかった時に、画面の姿を写すのに使う (PenthouseCapture.swift)
+    var hangImageInPenthouse: ((_ src: String, _ cssRect: CGRect) -> Void)?
+    // 右クリックの「範囲を Penthouse に飾る」。範囲を選ぶ帳を降ろす (Tab が入れる)
+    var beginAreaClip: (() -> Void)?
+
     // 右クリックの「〜を新規ウィンドウで開く」一式。
     // WebKit 任せにすると、これらは window.open() と同じ道
     // (createWebViewWith、navigationType は .other) を通ってくる。
@@ -637,6 +647,128 @@ final class SkyscraperWebView: WKWebView {
                                   keyEquivalent: "")
             item.target = self
             menu.insertItem(item, at: index + 1)
+        }
+        // WebKit は文字を選んでいる時だけ「コピー」を出す。
+        // それを目印に、すぐ下へ「Penthouse に飾る」を足す
+        if hangInPenthouse != nil,
+           let index = menu.items.firstIndex(where: {
+               $0.identifier?.rawValue == "WKMenuItemIdentifierCopy"
+           }) {
+            let item = NSMenuItem(title: String(localized: "Hang in Penthouse"),
+                                  action: #selector(hangSelectionInPenthouse(_:)),
+                                  keyEquivalent: "")
+            item.target = self
+            menu.insertItem(item, at: index + 1)
+        }
+        // 画像の上では WebKit が「イメージをコピー」を出す。その直下へ足す
+        if hangImageInPenthouse != nil,
+           let index = menu.items.firstIndex(where: {
+               $0.identifier?.rawValue == "WKMenuItemIdentifierCopyImage"
+           }) ?? menu.items.firstIndex(where: {
+               $0.identifier?.rawValue == "WKMenuItemIdentifierDownloadImage"
+           }) {
+            let item = NSMenuItem(title: String(localized: "Hang Image in Penthouse"),
+                                  action: #selector(hangImageAtLastClick(_:)),
+                                  keyEquivalent: "")
+            item.target = self
+            menu.insertItem(item, at: index + 1)
+        }
+        // 範囲の切り抜きは、どこで右クリックしても出す。
+        // 「要素の詳細を表示」の手前に、区切り線で離して置く
+        if beginAreaClip != nil {
+            let item = NSMenuItem(title: String(localized: "Hang Area in Penthouse…"),
+                                  action: #selector(beginAreaClipFromMenu(_:)),
+                                  keyEquivalent: "")
+            item.target = self
+            if let index = menu.items.firstIndex(where: {
+                $0.identifier?.rawValue == "WKMenuItemIdentifierInspectElement"
+            }) {
+                menu.insertItem(item, at: index)
+                menu.insertItem(.separator(), at: index + 1)
+            } else {
+                if let last = menu.items.last, !last.isSeparatorItem {
+                    menu.addItem(.separator())
+                }
+                menu.addItem(item)
+            }
+        }
+    }
+
+    // 右クリック位置の画像を探し、番地と位置を返す JS。
+    // 親を辿り、<img> が無ければ背景画像も見る (downloadImageAtLastClick と同じ探し方)
+    private var imageAtLastClickJS: String {
+        """
+        (() => {
+            let el = document.elementFromPoint(\(lastRightClick.x), \(lastRightClick.y));
+            while (el) {
+                let src = null;
+                if (el.tagName === 'IMG') {
+                    src = el.currentSrc || el.src || null;
+                } else {
+                    const bg = window.getComputedStyle(el).backgroundImage || '';
+                    const m = bg.match(/url\\(["']?([^"')]+)["']?\\)/);
+                    if (m) { src = m[1]; }
+                }
+                if (src) {
+                    const r = el.getBoundingClientRect();
+                    let href = src;
+                    try { href = new URL(src, document.baseURI).href; } catch (e) {}
+                    return { src: href, x: r.left, y: r.top, w: r.width, h: r.height };
+                }
+                el = el.parentElement;
+            }
+            return null;
+        })();
+        """
+    }
+
+    @objc private func hangImageAtLastClick(_ sender: Any?) {
+        evaluateJavaScript(imageAtLastClickJS) { [weak self] result, _ in
+            guard let info = result as? [String: Any],
+                  let src = info["src"] as? String else {
+                NSSound.beep()
+                return
+            }
+            func number(_ key: String) -> CGFloat {
+                CGFloat((info[key] as? NSNumber)?.doubleValue ?? 0)
+            }
+            let rect = CGRect(x: number("x"), y: number("y"), width: number("w"), height: number("h"))
+            self?.hangImageInPenthouse?(src, rect)
+        }
+    }
+
+    @objc private func beginAreaClipFromMenu(_ sender: Any?) {
+        beginAreaClip?()
+    }
+
+    // 選んでいる文字を返す JS。
+    // 入力欄の中の選択は getSelection() に出てこないので、そちらは値から切り出す。
+    // パスワード欄は相手にしない (type で弾く)
+    private static let selectedTextJS = """
+    (() => {
+        const el = document.activeElement;
+        if (el && (el.tagName === 'TEXTAREA' ||
+                   (el.tagName === 'INPUT' && /^(text|search|url|email|tel)$/i.test(el.type)))) {
+            try {
+                const s = el.value.substring(el.selectionStart, el.selectionEnd);
+                if (s) { return s; }
+            } catch (e) {}
+        }
+        return window.getSelection().toString();
+    })();
+    """
+
+    // 選んだ文字を Penthouse へ。
+    // 枠 (iframe) の中の選択は一番上の文書からは見えず、空で返ってくる。
+    // その時は黙って見送らずに鳴らす——押したのに何も起きないのが一番困る
+    @objc private func hangSelectionInPenthouse(_ sender: Any?) {
+        evaluateJavaScript(Self.selectedTextJS) { [weak self] result, _ in
+            guard let text = result as? String,
+                  !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                NSSound.beep()
+                return
+            }
+            self?.hangInPenthouse?(text)
         }
     }
 
@@ -881,6 +1013,16 @@ final class Tab: NSObject, ObservableObject, Identifiable {
     @Published var loadProgress: Double = 0
     @Published var pageTitle: String = ""
     @Published var isHome: Bool = true
+    // Penthouse (Penthouse.swift) を被せているか。
+    // ロビーにもページにも被せられる。下のページは生きたまま裏で待つので、
+    // 下りれば (⌘[・戻るボタン・案内板) 元の場所にそのまま戻る
+    @Published var isPenthouse: Bool = false
+    // 切り抜いた合図。増えるたびに枠の隅でエレベーターの針が最上階を指す
+    @Published var clipSignal: Int = 0
+    // 直前に飾った一枚。知らせの札のメモ欄は、この一枚にメモを添える
+    private(set) var lastClipID: UUID?
+    // 範囲を選ぶ帳 (PenthouseCapture.swift の AreaClipOverlay) を降ろしているか
+    @Published var isSelectingArea: Bool = false
     @Published var addressBarFocusTrigger: Int = 0
     // 音を鳴らしているか（🔊インジケータ用）
     @Published var isPlayingAudio: Bool = false
@@ -1765,6 +1907,23 @@ final class Tab: NSObject, ObservableObject, Identifiable {
             self?.openInPrivateWindow?(url)
         }
 
+        // 右クリックの「Penthouse に飾る」。
+        // プライベートのタブでも出す——ブックマークと同じく、自分で選んで残す物だから
+        (webView as? SkyscraperWebView)?.hangInPenthouse = { [weak self] text in
+            guard let self else { return }
+            let url = self.webView.url?.absoluteString ?? self.urlText
+            if let id = PenthouseStore.shared.addText(text, sourceURL: url,
+                                                      sourceTitle: self.pageTitle) {
+                self.didHang(id)
+            }
+        }
+        (webView as? SkyscraperWebView)?.hangImageInPenthouse = { [weak self] src, rect in
+            self?.hangImage(src: src, cssRect: rect)
+        }
+        (webView as? SkyscraperWebView)?.beginAreaClip = { [weak self] in
+            self?.beginAreaClip()
+        }
+
         // トラックパッドの2本指スワイプで戻る／進む
         webView.allowsBackForwardNavigationGestures = true
         // ピンチで拡大・縮小、スマートズーム (トラックパッドの2本指ダブルタップ、
@@ -2111,6 +2270,9 @@ final class Tab: NSObject, ObservableObject, Identifiable {
     func load() {
         guard let url = Tab.resolveURL(from: urlText) else { return }
         isHome = false
+        // どこかへ向かうなら最上階からは下りる。範囲を選んでいる最中なら畳む
+        isPenthouse = false
+        isSelectingArea = false
         // 別の行き先へ向かう。前の持ち上げの控えを連れて行かない
         // (残しておくと、見切り役がこの読み込みを止めに来る)
         finishUpgrade()
@@ -2264,8 +2426,87 @@ final class Tab: NSObject, ObservableObject, Identifiable {
         serverTrusts[host]
     }
 
-    func goBack()    { webView.goBack() }
-    func goForward() { webView.goForward() }
+    // Penthouse に居る間の「戻る」は、下の階へ下りること
+    func goBack() {
+        if isPenthouse {
+            leavePenthouse()
+            return
+        }
+        webView.goBack()
+    }
+    func goForward() {
+        isPenthouse = false
+        webView.goForward()
+    }
+
+    // 最上階へ上がる・下りる (Penthouse.swift)
+    func enterPenthouse() {
+        isSelectingArea = false
+        isPenthouse = true
+    }
+    func leavePenthouse() { isPenthouse = false }
+
+    // ── Penthouse への切り抜き (PenthouseCapture.swift) ──
+
+    // 右クリックした画像を飾る。
+    // 先に画面の姿を写しておき (待っている間にページが動いても困らないように)、
+    // 元の画像を取りに行って、取れればそちらを、駄目なら写しを飾る
+    func hangImage(src: String, cssRect: CGRect) {
+        guard let web = webView as? SkyscraperWebView else { return }
+        let pageURL = webView.url?.absoluteString ?? urlText
+        let title = pageTitle
+        let userAgent = webView.customUserAgent
+        let cookieStore = webView.configuration.websiteDataStore.httpCookieStore
+        let rect = web.topLeftRect(fromCSS: cssRect)
+        Task { @MainActor [weak self] in
+            let shot = await web.snapshotPNG(topLeft: rect)
+            var original: Data?
+            if let url = URL(string: src) {
+                let cookies = await cookieStore.allCookies()
+                original = await PenthouseImageFetcher.fetch(url, referer: pageURL,
+                                                             userAgent: userAgent,
+                                                             cookies: cookies)
+            }
+            guard let data = original ?? shot,
+                  let id = PenthouseStore.shared.addImage(data, kind: .image,
+                                                          sourceURL: pageURL,
+                                                          sourceTitle: title) else {
+                NSSound.beep()
+                return
+            }
+            self?.didHang(id)
+        }
+    }
+
+    // 飾れた。知らせの札を出す (札はこの一枚にメモを添えられる)
+    private func didHang(_ id: UUID) {
+        lastClipID = id
+        clipSignal &+= 1
+    }
+
+    // 範囲を選ぶ帳を降ろす。ロビーや最上階では写す物が無いので降ろさない
+    func beginAreaClip() {
+        guard !isHome, !isPenthouse, loadError == nil else { return }
+        isSelectingArea = true
+    }
+
+    // 帳の上で選んだ四角 (WebView の左上原点の座標) を写して飾る
+    func hangArea(_ rect: CGRect) {
+        isSelectingArea = false
+        guard let web = webView as? SkyscraperWebView else { return }
+        let pageURL = webView.url?.absoluteString ?? urlText
+        let title = pageTitle
+        Task { @MainActor [weak self] in
+            guard let data = await web.snapshotPNG(topLeft: rect),
+                  let id = PenthouseStore.shared.addImage(data, kind: .snapshot,
+                                                          sourceURL: pageURL,
+                                                          sourceTitle: title) else {
+                NSSound.beep()
+                return
+            }
+            self?.didHang(id)
+        }
+    }
 
     // ── 戻る／進むの履歴 (長押しメニュー用)──
 
@@ -2288,6 +2529,7 @@ final class Tab: NSObject, ObservableObject, Identifiable {
     // 既に一覧から外れた項目を渡しても WKWebView が黙って無視するので、
     // メニューを開いてから選ぶまでの間にページが動いても壊れない
     func go(to item: WKBackForwardListItem) {
+        isPenthouse = false
         webView.go(to: item)
     }
 
@@ -5179,6 +5421,21 @@ struct SkyscraperMark: View {
     var litWindows: Double = 0
     // 尖塔の先の灯り。夜だけ点ける
     var beacon: Bool = false
+    // 最上階 (Penthouse.swift) を押した時の行き先。nil なら押せない、ただの絵
+    var onPenthouse: (() -> Void)? = nil
+
+    // 最上階にマウスが乗っているか。乗っている間は最上階が金に灯る
+    @State private var hoveringTop = false
+    // エレベーターの籠。押すと一階から最上階まで昇り、着いたら部屋を開ける
+    @State private var carVisible = false
+    @State private var carProgress: Double = 0
+
+    // 籠が通る高さ (ビルの下端から測る)。一階の中ほどから最上階の中ほどまで。
+    // 段の高さ (下の tier の 22・52・18) から割り出してある
+    private let carStart: CGFloat = 11
+    private let carEnd: CGFloat = 22 + 52 + 9
+    private let carSize = CGSize(width: 4, height: 6)
+
     var body: some View {
         VStack(spacing: 0) {
             Triangle().fill(fill)
@@ -5187,16 +5444,81 @@ struct SkyscraperMark: View {
                 .overlay(alignment: .top) {
                     if beacon { BeaconLight().offset(y: -3) }
                 }
-            tier(18, 18, cols: 2, rows: 2, seed: 0)
+            tier(18, 18, cols: 2, rows: 2, seed: 0,
+                 glow: hoveringTop || carProgress >= 1)
             // 胴は縦長の一本柱。高さは以前の二段 (24 + 28) の合計にして、
             // ビル全体の背丈とサンバーストとの位置関係を変えない
             tier(34, 52, cols: 4, rows: 8, seed: 10)
             tier(74, 22, cols: 9, rows: 2, seed: 50)
         }
+        // 昇っていく籠。普段は透明にして置いておく (出し入れすると動きが付かない)
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(color)
+                .frame(width: carSize.width, height: carSize.height)
+                .offset(y: -(carStart + (carEnd - carStart) * carProgress - carSize.height / 2))
+                .opacity(carVisible ? 1 : 0)
+                .allowsHitTesting(false)
+        }
+        // 最上階の入口。下の段より手前に重ねないと、はみ出した分が胴に隠れて押せない。
+        // 当たりの中ほどを最上階の中ほど (上端から 16 + 9) に合わせる
+        .overlay(alignment: .top) {
+            if onPenthouse != nil {
+                penthouseDoor.offset(y: 16 + 9 - 17)
+            }
+        }
+        // 最上階の名札。乗っている間だけ尖塔の上に出す
+        .overlay(alignment: .top) {
+            Text("PENTHOUSE")
+                .font(.system(size: 9, design: .serif))
+                .tracking(3)
+                .foregroundColor(color)
+                .fixedSize()
+                .offset(y: -18)
+                .opacity(hoveringTop ? 1 : 0)
+                .allowsHitTesting(false)
+        }
     }
+
+    // 最上階の入口。18pt 四方の段そのままだと狙いにくいので、
+    // 尖塔の根元まで含めた一回り大きな見えない当たりを被せる
+    private var penthouseDoor: some View {
+        Color.clear
+            .frame(width: 36, height: 34)
+            .contentShape(Rectangle())
+            .onHover { h in
+                withAnimation(.easeOut(duration: 0.2)) { hoveringTop = h }
+            }
+            // 押したら指を外す。ロビーごと消える前に SwiftUI に外させておかないと、
+            // サイドバーで指が蘇る (PenthouseCapture.swift の PenthouseCursor)
+            .pointerStyle(carVisible ? nil : PointerStyle.link)
+            .onTapGesture { ascend() }
+            .accessibilityElement()
+            .accessibilityLabel(Text("Penthouse"))
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction { ascend() }
+    }
+
+    private func ascend() {
+        guard let onPenthouse, !carVisible else { return }
+        carVisible = true
+        withAnimation(.easeIn(duration: 0.5)) { carProgress = 1 }
+        Task { @MainActor in
+            // 籠が着いて最上階が灯るのを、ほんの少し見せてから開ける
+            try? await Task.sleep(for: .milliseconds(650))
+            onPenthouse()
+            carVisible = false
+            carProgress = 0
+            // 押した所 (指のカーソル) ごとロビーが消えるので、カーソルを矢印へ戻す
+            PenthouseCursor.reset()
+        }
+    }
+
     private func tier(_ w: CGFloat, _ h: CGFloat,
-                      cols: Int, rows: Int, seed: Int) -> some View {
+                      cols: Int, rows: Int, seed: Int,
+                      glow: Bool = false) -> some View {
         Rectangle().fill(fill)
+            .overlay(Rectangle().fill(color.opacity(glow ? 0.35 : 0)))
             .overlay {
                 if litWindows > 0 {
                     WindowGrid(cols: cols, rows: rows, seed: seed, lit: litWindows)
@@ -5265,7 +5587,9 @@ struct NewTabPage: View {
                             lineWidth: 0.8
                         )
                         .frame(width: 330, height: 150)
-                    SkyscraperMark(litWindows: phase.litWindows, beacon: phase == .night)
+                    // てっぺんを押すと最上階 (Penthouse.swift) へ上がる
+                    SkyscraperMark(litWindows: phase.litWindows, beacon: phase == .night,
+                                   onPenthouse: { tab.enterPenthouse() })
                 }
                 .animation(.easeInOut(duration: 1.2), value: phase)
             }
@@ -7554,7 +7878,7 @@ struct BrowserPane: View {
         HStack(spacing: 10) {
             HoldNavButton(
                 system: "chevron.left",
-                disabled: !tab.canGoBack,
+                disabled: !(tab.canGoBack || tab.isPenthouse),
                 action: { tab.goBack() },
                 titles: { tab.backHistory.map { Tab.historyLabel(for: $0) } },
                 onSelect: { index in
