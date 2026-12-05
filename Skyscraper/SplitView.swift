@@ -424,6 +424,9 @@ private struct PaneContent: View {
                 )
             } else if tab.isHome {
                 NewTabPage(tab: tab)
+            } else if tab.isSelectingArea {
+                // 範囲を選ぶ帳 (PenthouseCapture.swift)。ページの上に被せる
+                AreaClipOverlay(tab: tab)
             }
         }
         // 触っていない側を押したら、そちらを選ぶ。押した先の釦もそのまま効く

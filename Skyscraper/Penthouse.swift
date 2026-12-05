@@ -6,13 +6,17 @@
 //  最上階の壁に飾って眺める。下の階 (普段のブラウジング) は調べる場所、
 //  ここは好きなものを集めて楽しむ場所。
 //
+//  フェーズ2 で足したもの (PenthouseCapture.swift)：
+//  ・右クリックの「画像を Penthouse に飾る」。元の画像ファイルを取りに行く
+//  ・右クリックと館内案内板の「範囲を Penthouse に飾る」。ドラッグした四角を写す
+//
 //  フェーズ1 で持っているもの：
 //  ・右クリックの「Penthouse に飾る」で、選んだ文字を元ページの URL・題と一緒に保存
 //  ・切り抜いた直後に、枠の隅でエレベーターの針が最上階を指す
 //  ・一覧 (タブの上に被せて出す。下のロビーやページは生きたまま)
 //  ・入口はロビーのビルのてっぺんと、館内案内板 (⌥⌘K) の 3F
 //
-//  画像・範囲のスナップショット (フェーズ2)、額縁と並べ替えとメモ (フェーズ3)、
+//  額縁と並べ替えとメモ (フェーズ3)、
 //  PDF と AirDrop (フェーズ4) はまだ無い。保存の器だけは先に用意してある
 //
 
@@ -139,6 +143,17 @@ final class PenthouseStore: ObservableObject {
         return save()
     }
 
+    // 画像を一枚飾る (image は元の画像ファイル、snapshot は写したページの一部)。
+    // 中身はそのまま持つ。元ページが消えても残るように
+    @discardableResult
+    func addImage(_ data: Data, kind: ClippingKind,
+                  sourceURL: String, sourceTitle: String) -> Bool {
+        guard kind != .text, !data.isEmpty, let context else { return false }
+        context.insert(Clipping(kind: kind, imageData: data,
+                                sourceURL: sourceURL, sourceTitle: sourceTitle))
+        return save()
+    }
+
     // 壁から外す。取り消し用の控えを返す
     @discardableResult
     func remove(_ clipping: Clipping) -> ClippingDraft? {
@@ -190,6 +205,9 @@ struct PenthouseView: View {
     @ObservedObject var tab: Tab
     @ObservedObject private var store = PenthouseStore.shared
 
+    // 大きく広げて見ている一枚 (画像・範囲の写し)
+    @State private var viewing: Clipping?
+
     // 外したばかりの一枚。足元に「取り消す」を出している間だけ持つ
     @State private var removed: ClippingDraft?
     @State private var undoExpiry: Task<Void, Never>?
@@ -217,7 +235,23 @@ struct PenthouseView: View {
         .background(Deco.ink)
         .overlay { LobbyFrame() }
         .overlay(alignment: .bottom) { undoBar }
-        .animation(.easeOut(duration: 0.25), value: removed == nil)
+        // 外すたびに札を差し替えて滑らせる。「出ているか」だけを見ていると、
+        // 札が出ている間に続けて外した時に動きが付かない
+        .animation(.easeOut(duration: 0.25), value: removed?.id)
+        // 見る窓。壁の上に被せる
+        .overlay {
+            if let viewing {
+                ClippingViewer(clipping: viewing,
+                               window: tab.webView.window,
+                               onOpen: {
+                                   self.viewing = nil
+                                   open(viewing)
+                               },
+                               onClose: { self.viewing = nil })
+                    .transition(.opacity)
+            }
+        }
+        .animation(.easeOut(duration: 0.18), value: viewing?.id)
     }
 
     private var header: some View {
@@ -262,6 +296,7 @@ struct PenthouseView: View {
             ForEach(store.clippings) { clipping in
                 ClippingCard(clipping: clipping,
                              onOpen: { open(clipping) },
+                             onView: { viewing = clipping },
                              onRemove: { remove(clipping) })
             }
         }
@@ -270,7 +305,7 @@ struct PenthouseView: View {
 
     @ViewBuilder
     private var undoBar: some View {
-        if removed != nil {
+        if let removed {
             HStack(spacing: 14) {
                 Text("Removed from the Penthouse.")
                     .font(.system(size: 12, design: .serif))
@@ -285,6 +320,8 @@ struct PenthouseView: View {
             .background(Deco.panel)
             .overlay(Rectangle().stroke(Deco.gold.opacity(0.6), lineWidth: 1))
             .padding(.bottom, Self.frameInset + 22)
+            // 外した一枚ごとに別の札として扱う。前の札が下へ引っ込み、新しい札が上がってくる
+            .id(removed.id)
             .transition(.opacity.combined(with: .move(edge: .bottom)))
         }
     }
@@ -320,9 +357,17 @@ struct PenthouseView: View {
 private struct ClippingCard: View {
     let clipping: Clipping
     let onOpen: () -> Void
+    // 画像を押した時。見る窓で大きく広げる
+    let onView: () -> Void
     let onRemove: () -> Void
 
     @State private var hovering = false
+    // 出どころを押して元のページへ向かうところか。立ったら指を外してから向かう
+    @State private var leaving = false
+    // 画像の上で虫眼鏡を積んでいるか。積んだ分だけ降ろすための控え
+    @State private var zoomCursorPushed = false
+    // 画像の切り抜きの絵。データから起こすのは一度だけにする
+    @State private var image: NSImage?
     // 本文の丈 (組んだままの高さ)。これが上限を越えたら、カードの中で転がす
     @State private var textHeight: CGFloat = 0
     // 転がして末尾まで来たか。来たら下端のぼかしを外す
@@ -330,6 +375,8 @@ private struct ClippingCard: View {
 
     // 本文を見せる高さの上限 (およそ十行)。越えた分はカードの中で転がす
     private static let maxTextHeight: CGFloat = 260
+    // 画像を見せる高さの上限。縦長の物はここで収める
+    private static let maxImageHeight: CGFloat = 360
 
     private var overflowing: Bool { textHeight > Self.maxTextHeight }
 
@@ -340,6 +387,99 @@ private struct ClippingCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
+            if clipping.kind == .text {
+                textBody
+            } else {
+                imageBody
+            }
+
+            Rectangle().fill(Deco.faintGold).frame(width: 28, height: 1)
+
+            sourceLine
+        }
+        .padding(18)
+        .background(Deco.panel)
+        .overlay(
+            Rectangle().stroke(Deco.gold.opacity(hovering ? 0.75 : 0.35), lineWidth: 1)
+        )
+        .onHover { h in
+            withAnimation(.easeOut(duration: 0.15)) { hovering = h }
+        }
+        // 外した・下りた等でカードごと消えた時の、カーソルの後始末
+        .onDisappear {
+            setZoomCursor(false)
+            PenthouseCursor.reset()
+        }
+        .task(id: clipping.id) {
+            guard clipping.kind != .text, let data = clipping.imageData else { return }
+            image = NSImage(data: data)
+        }
+        .contextMenu {
+            Button("Open Original Page", action: onOpen)
+                .disabled(clipping.sourceURL.isEmpty)
+            if clipping.kind == .text {
+                Button("Copy Text") {
+                    let pb = NSPasteboard.general
+                    pb.clearContents()
+                    pb.setString(clipping.text ?? "", forType: .string)
+                }
+            } else {
+                Button("Copy Image") {
+                    guard let image else { return }
+                    let pb = NSPasteboard.general
+                    pb.clearContents()
+                    pb.writeObjects([image])
+                }
+                .disabled(image == nil)
+            }
+            Divider()
+            Button("Remove from Penthouse", role: .destructive, action: onRemove)
+        }
+    }
+
+    // 虫眼鏡を積む・降ろす。二重に積んだり、積んでいないのに降ろしたりしない
+    private func setZoomCursor(_ on: Bool) {
+        if on, !zoomCursorPushed {
+            NSCursor.zoomIn.push()
+            zoomCursorPushed = true
+        } else if !on, zoomCursorPushed {
+            NSCursor.pop()
+            zoomCursorPushed = false
+        }
+    }
+
+    // 画像は縦横の比を保ったまま、カードの幅に収める
+    @ViewBuilder
+    private var imageBody: some View {
+        if let image {
+            Image(nsImage: image)
+                .resizable()
+                .interpolation(.high)
+                .scaledToFit()
+                .frame(maxWidth: .infinity, maxHeight: Self.maxImageHeight)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    // 見る窓が上に被さる。虫眼鏡はここで降ろしておく
+                    setZoomCursor(false)
+                    onView()
+                }
+                // 虫眼鏡は SwiftUI の pointerStyle ではなく AppKit の積み重ねで出す。
+                // pointerStyle だと、カードがマウスの下に居るまま消えた時
+                // (右クリックで外した時、⌘[ で下りた時) に SwiftUI の中に古い覚えが残り、
+                // 空の壁やサイドバーで虫眼鏡が蘇る。積み重ねなら、消える時に
+                // onDisappear で必ず降ろせる
+                .onHover { setZoomCursor($0) }
+                .help("View")
+        } else {
+            // 起こしている間の場所取り
+            Rectangle()
+                .fill(Deco.ink.opacity(0.4))
+                .frame(height: 120)
+        }
+    }
+
+    private var textBody: some View {
+        VStack(spacing: 0) {
             // 長い切り抜きも省略せずに、カードの中で転がして読めるようにする。
             // 短いものは丈ぴったりで、転がす余地も無い
             ScrollView {
@@ -371,47 +511,228 @@ private struct ClippingCard: View {
                 }
             }
             .animation(.easeOut(duration: 0.2), value: atEnd)
+        }
+    }
 
-            Rectangle().fill(Deco.faintGold).frame(width: 28, height: 1)
+    // 出どころ。押すと元のページへ
+    private var sourceLine: some View {
+        Button {
+            // 指を外し、SwiftUI が見届けてから向かう (壁ごと消えるので)
+            leaving = true
+            PenthouseCursor.afterLeaving(onOpen)
+        } label: {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(sourceName)
+                    .font(.system(size: 11, design: .serif))
+                    .foregroundColor(hovering ? Deco.gold : Deco.dimGold)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Text(clipping.createdAt, format: .dateTime.year().month().day())
+                    .font(.system(size: 10, design: .serif))
+                    .foregroundColor(Deco.faintGold)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .pointerStyle(leaving ? nil : PointerStyle.link)
+        .help(clipping.sourceURL)
+    }
+}
 
-            // 出どころ。押すと元のページへ
-            Button(action: onOpen) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(sourceName)
-                        .font(.system(size: 11, design: .serif))
-                        .foregroundColor(hovering ? Deco.gold : Deco.dimGold)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Text(clipping.createdAt, format: .dateTime.year().month().day())
-                        .font(.system(size: 10, design: .serif))
-                        .foregroundColor(Deco.faintGold)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
+// MARK: - 見る窓
+
+// 画像・範囲の写しを大きく広げて見る、壁の上の窓。
+// 窓に収まる物は元の大きさで、収まらない物はまず窓に合わせて縮めて出し、
+// 「Actual Size」で元の大きさにして縦横に転がせる。画像を二度押しでも切り替わる。
+// 閉じ方は Esc、外側を押す、× (覗き窓 Peek.swift と同じ)
+private struct ClippingViewer: View {
+    let clipping: Clipping
+    // Esc を拾う窓。押された窓の分だけ閉じる
+    let window: NSWindow?
+    let onOpen: () -> Void
+    let onClose: () -> Void
+
+    @State private var image: NSImage?
+    // 元の大きさで見ているか。窓に収まる物は、これに関係なく元の大きさ
+    @State private var actualSize = false
+    @State private var escMonitor: Any?
+
+    // 絵の周りの余白
+    private static let inset: CGFloat = 20
+
+    private var sourceName: String {
+        if !clipping.sourceTitle.isEmpty { return clipping.sourceTitle }
+        return URL(string: clipping.sourceURL)?.host() ?? clipping.sourceURL
+    }
+
+    var body: some View {
+        ZStack {
+            // 外側の帳。押せば閉じる
+            Deco.ink.opacity(0.78)
                 .contentShape(Rectangle())
+                .onTapGesture(perform: onClose)
+
+            GeometryReader { geo in
+                // 見出しの丈 (罫を含む) を引いた、絵を置ける広さ
+                let area = CGSize(width: geo.size.width, height: max(geo.size.height - 47, 0))
+                VStack(spacing: 0) {
+                    header(area: area)
+                    Rectangle().fill(Deco.faintGold).frame(height: 1)
+                    picture(in: area)
+                        .frame(width: area.width, height: area.height)
+                        .clipped()
+                }
+            }
+            .background(Deco.ink)
+            // 金の二重罫。外は濃く、内は淡く
+            .overlay(Rectangle().stroke(Deco.gold, lineWidth: 1))
+            .overlay(Rectangle().stroke(Deco.faintGold, lineWidth: 1).padding(-5))
+            .shadow(color: .black.opacity(0.5), radius: 24, y: 8)
+            .padding(.horizontal, 56)
+            .padding(.vertical, 40)
+        }
+        .task(id: clipping.id) {
+            image = clipping.imageData.flatMap { NSImage(data: $0) }
+        }
+        .onAppear {
+            startEscWatch()
+            // 押したカードの虫眼鏡が窓の上に残らないように
+            PenthouseCursor.reset()
+        }
+        .onDisappear(perform: stopEscWatch)
+    }
+
+    // 窓に合わせた時の倍率。元より大きくはしない
+    private func fitScale(_ natural: CGSize, in area: CGSize) -> CGFloat {
+        guard natural.width > 0, natural.height > 0 else { return 1 }
+        let w = (area.width - Self.inset * 2) / natural.width
+        let h = (area.height - Self.inset * 2) / natural.height
+        return max(min(w, h, 1), 0.01)
+    }
+
+    @ViewBuilder
+    private func picture(in area: CGSize) -> some View {
+        if let image {
+            let natural = image.size
+            let fit = fitScale(natural, in: area)
+            if actualSize || fit >= 1 {
+                // 元の大きさ。はみ出す分は縦横に転がす。収まる物は真ん中に
+                ScrollView([.horizontal, .vertical]) {
+                    Image(nsImage: image)
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: natural.width, height: natural.height)
+                        .padding(Self.inset)
+                        .frame(minWidth: area.width, minHeight: area.height)
+                        .onTapGesture(count: 2) { if fit < 1 { actualSize = false } }
+                }
+            } else {
+                Image(nsImage: image)
+                    .resizable()
+                    .interpolation(.high)
+                    .frame(width: natural.width * fit, height: natural.height * fit)
+                    .frame(width: area.width, height: area.height)
+                    .contentShape(Rectangle())
+                    .onTapGesture(count: 2) { actualSize = true }
+            }
+        } else {
+            Color.clear
+        }
+    }
+
+    private func header(area: CGSize) -> some View {
+        HStack(spacing: 10) {
+            // 菱形の点。覗き窓の見出しと同じ意匠
+            Image(systemName: "diamond.fill")
+                .font(.system(size: 6))
+                .foregroundColor(Deco.gold)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(sourceName)
+                    .font(.system(size: 12, design: .serif))
+                    .tracking(1)
+                    .foregroundColor(Deco.cream)
+                    .lineLimit(1)
+                Text(clipping.createdAt, format: .dateTime.year().month().day())
+                    .font(.system(size: 10, design: .serif))
+                    .foregroundColor(Deco.dimGold)
+            }
+
+            Spacer(minLength: 12)
+
+            // 窓に収まらない物だけ、倍率と切り替えを出す
+            if let image {
+                let fit = fitScale(image.size, in: area)
+                if fit < 1 {
+                    Text(Double(actualSize ? 1 : fit),
+                         format: .percent.precision(.fractionLength(0)))
+                        .font(.system(size: 11, design: .serif))
+                        .monospacedDigit()
+                        .foregroundColor(Deco.dimGold)
+                    headerButton(actualSize ? "Fit to Window" : "Actual Size",
+                                 symbol: actualSize
+                                    ? "arrow.down.right.and.arrow.up.left"
+                                    : "arrow.up.left.and.arrow.down.right") {
+                        actualSize.toggle()
+                    }
+                }
+            }
+
+            if !clipping.sourceURL.isEmpty {
+                headerButton("Open Original Page", symbol: "arrow.up.forward.square",
+                             action: onOpen)
+            }
+
+            Button(action: onClose) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(Deco.gold)
+                    .frame(width: 24, height: 24)
             }
             .buttonStyle(.plain)
-            .pointerStyle(.link)
-            .help(clipping.sourceURL)
+            .help("Close (Esc)")
         }
-        .padding(18)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .frame(height: 46)
         .background(Deco.panel)
-        .overlay(
-            Rectangle().stroke(Deco.gold.opacity(hovering ? 0.75 : 0.35), lineWidth: 1)
-        )
-        .onHover { h in
-            withAnimation(.easeOut(duration: 0.15)) { hovering = h }
-        }
-        .contextMenu {
-            Button("Open Original Page", action: onOpen)
-                .disabled(clipping.sourceURL.isEmpty)
-            Button("Copy Text") {
-                let pb = NSPasteboard.general
-                pb.clearContents()
-                pb.setString(clipping.text ?? "", forType: .string)
+    }
+
+    private func headerButton(_ title: LocalizedStringKey, symbol: String,
+                              action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: symbol)
+                Text(title)
             }
-            Divider()
-            Button("Remove from Penthouse", role: .destructive, action: onRemove)
+            .font(.system(size: 11, design: .serif))
+            .tracking(1)
+            .foregroundColor(Deco.gold)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .overlay(Rectangle().stroke(Deco.faintGold, lineWidth: 1))
         }
+        .buttonStyle(.plain)
+    }
+
+    // ── Esc ──
+    //
+    // 窓が二枚あっても、押された窓の分だけ閉じる
+    private func startEscWatch() {
+        guard escMonitor == nil else { return }
+        escMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            guard event.keyCode == 53,
+                  let window,
+                  event.window === window else { return event }
+            onClose()
+            return nil
+        }
+    }
+
+    private func stopEscWatch() {
+        if let escMonitor { NSEvent.removeMonitor(escMonitor) }
+        escMonitor = nil
     }
 }
 

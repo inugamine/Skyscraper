@@ -295,6 +295,10 @@ enum Directory {
             list.append(action("Copy Clean Link", symbol: "link", shortcut: "⇧⌘C") {
                 CleanLink.copyPage(of: page)
             })
+            // ページの一部を写して Penthouse に飾る (PenthouseCapture.swift)
+            list.append(action("Hang Area in Penthouse…", symbol: "rectangle.dashed") {
+                page.beginAreaClip()
+            })
             list.append(action("Reload", symbol: "arrow.clockwise", shortcut: "⌘R") {
                 page.reload()
             })
