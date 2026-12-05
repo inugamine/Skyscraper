@@ -78,9 +78,6 @@ final class PenthouseStore: ObservableObject {
     private var reloadTask: Task<Void, Never>?
 
     private init() {
-        #if DEBUG
-        Self.initializeCloudKitSchemaIfRequested()
-        #endif
         do {
             // iCloud の自分専用の領域 (private database) と同期する。
             // 設定は Mezzanine と共通 (PenthouseModel.swift)。
@@ -219,58 +216,6 @@ final class PenthouseStore: ObservableObject {
         clippings = (try? context.fetch(descriptor)) ?? []
     }
 }
-
-// MARK: - CloudKit のスキーマを作る (開発の時だけ)
-
-#if DEBUG
-extension PenthouseStore {
-    // CloudKit に壁の記録の形 (CD_Clipping) を作る。
-    //
-    // Developer ID のアプリは本番 (Production) 環境に繋がり、本番では記録の形を
-    // その場で作れない。なので一度だけ、開発 (Development) 環境に繋いだ Debug ビルドで
-    // これを走らせて形を作り、CloudKit Dashboard で本番へ出す。手順：
-    //   1. Skyscraper.entitlements に
-    //      com.apple.developer.icloud-container-environment = Development を一時的に足す
-    //   2. スキームの Arguments Passed On Launch に `-PenthouseInitSchema YES` を足して起動
-    //   3. Console.app で "Penthouse CloudKit schema initialized" が出たのを確かめる
-    //   4. CloudKit Dashboard で CD_Clipping ができているのを見て、Deploy Schema Changes
-    //   5. 1 と 2 を元に戻す
-    //
-    // 一時の保存先を作って全項目に値を入れた見本を送り、すぐ捨てる (Apple の勧める手順)。
-    // 本物の壁の保存先を開く前に走らせる (同じ箱に二つの同期役が同時に立たないように)
-    fileprivate static func initializeCloudKitSchemaIfRequested() {
-        guard UserDefaults.standard.bool(forKey: "PenthouseInitSchema") else { return }
-        do {
-            guard let model = NSManagedObjectModel.makeManagedObjectModel(for: [Clipping.self]) else {
-                logger.error("Could not build the Penthouse managed object model")
-                return
-            }
-            let url = FileManager.default.temporaryDirectory
-                .appendingPathComponent("PenthouseSchema-\(UUID().uuidString).store")
-            let description = NSPersistentStoreDescription(url: url)
-            description.cloudKitContainerOptions =
-                NSPersistentCloudKitContainerOptions(containerIdentifier: PenthouseSchema.containerID)
-            description.shouldAddStoreAsynchronously = false
-
-            let container = NSPersistentCloudKitContainer(name: "PenthouseSchema",
-                                                          managedObjectModel: model)
-            container.persistentStoreDescriptions = [description]
-            var loadError: Error?
-            container.loadPersistentStores { _, error in loadError = error }
-            if let loadError { throw loadError }
-
-            try container.initializeCloudKitSchema(options: [])
-            logger.info("Penthouse CloudKit schema initialized")
-
-            for store in container.persistentStoreCoordinator.persistentStores {
-                try container.persistentStoreCoordinator.remove(store)
-            }
-        } catch {
-            logger.error("Could not initialize the Penthouse CloudKit schema: \(error.localizedDescription, privacy: .public)")
-        }
-    }
-}
-#endif
 
 // MARK: - 最上階の部屋
 
