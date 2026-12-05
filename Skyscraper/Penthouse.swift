@@ -22,69 +22,21 @@
 //  ・石畳み (列ごとに上から詰める並べ方)
 //  ・アール・デコの額縁。色はカラーテーマの金から取る
 //
-//  PDF・AirDrop (フェーズ4) はまだ無い
+//  フェーズ4 で足したもの：
+//  ・iCloud 同期 (SwiftData に任せる。型と設定は PenthouseModel.swift、Mezzanine と共通)
+//  ・選ぶ (「選ぶ」ボタンの構え、または ⌘クリック)
+//  ・PDF の書き出しと共有 (AirDrop など)。選んだ物、無ければ全部 (PenthouseExport.swift)
 //
 
 import AppKit
 import Combine
+import CoreData
 import SwiftData
 import SwiftUI
 import UniformTypeIdentifiers
 import os
 
-// MARK: - 一枚ぶん
-
-enum ClippingKind: String {
-    case text, image, snapshot
-}
-
-// 切り抜き一枚。
-//
-// 将来 iCloud で同期する時に困らないよう、CloudKit の決まりに合わせてある：
-// 全ての項目に既定値を持たせ、一意制約 (@Attribute(.unique)) は付けない。
-// 種類は文字で持つ (enum のまま持つより、述語で絞る時に素直)
-@Model
-final class Clipping {
-    var id: UUID = UUID()
-    var kindRaw: String = ClippingKind.text.rawValue
-    // kind が text の時の中身
-    var text: String?
-    // kind が image / snapshot の時の中身 (フェーズ2)。
-    // 元ページが消えても残るよう、URL ではなくデータそのものを持つ
-    @Attribute(.externalStorage) var imageData: Data?
-    var sourceURL: String = ""
-    var sourceTitle: String = ""
-    var createdAt: Date = Date()
-    // 一言メモ (フェーズ3 で書けるようにする)
-    var note: String = ""
-    // 壁の上での並び順 (フェーズ3)。今は使っていない
-    var position: Double = 0
-
-    var kind: ClippingKind {
-        get { ClippingKind(rawValue: kindRaw) ?? .text }
-        set { kindRaw = newValue.rawValue }
-    }
-
-    init(id: UUID = UUID(),
-         kind: ClippingKind,
-         text: String? = nil,
-         imageData: Data? = nil,
-         sourceURL: String,
-         sourceTitle: String,
-         createdAt: Date = Date(),
-         note: String = "",
-         position: Double = 0) {
-        self.id = id
-        self.kindRaw = kind.rawValue
-        self.text = text
-        self.imageData = imageData
-        self.sourceURL = sourceURL
-        self.sourceTitle = sourceTitle
-        self.createdAt = createdAt
-        self.note = note
-        self.position = position
-    }
-}
+// 一枚ぶんの型 (Clipping) と保存先の設定は PenthouseModel.swift にある
 
 // 外した一枚の控え。取り消しで同じ姿のまま戻すのに使う。
 // 消した @Model の実体はもう触れないので、値だけ写し取っておく
@@ -120,20 +72,47 @@ final class PenthouseStore: ObservableObject {
     private static let logger = Logger(subsystem: "net.live-on.inugamine.Skyscraper",
                                        category: "Penthouse")
 
+    // 他の Mac (や Mezzanine) から届いた変更の見張り
+    private var remoteChangeObserver: NSObjectProtocol?
+    // 変更は細切れに何度も届くので、まとめて一度だけ読み直す
+    private var reloadTask: Task<Void, Never>?
+
     private init() {
+        #if DEBUG
+        Self.initializeCloudKitSchemaIfRequested()
+        #endif
         do {
-            // cloudKitDatabase は必ず .none にする。
-            // 既定の .automatic だと、アプリが CloudKit の権限 (ブックマーク同期用)
-            // を持っているのを見て、SwiftData が勝手に iCloud 同期を始めてしまう。
-            // 同期は今回やらない (器の形だけ合わせてある)
-            let config = ModelConfiguration("Penthouse",
-                                            schema: Schema([Clipping.self]),
-                                            cloudKitDatabase: .none)
-            container = try ModelContainer(for: Clipping.self, configurations: config)
+            // iCloud の自分専用の領域 (private database) と同期する。
+            // 設定は Mezzanine と共通 (PenthouseModel.swift)。
+            // iCloud に入っていない Mac では、手元だけの壁として普通に動く
+            container = try ModelContainer(for: Clipping.self,
+                                           configurations: PenthouseSchema.configuration())
         } catch {
             Self.logger.error("Could not open the Penthouse store: \(error.localizedDescription, privacy: .public)")
             container = nil
         }
+        reload()
+
+        // 他の端末の変更が手元の保存先へ取り込まれると、Core Data (SwiftData の下回り) が
+        // この知らせを出す。主の文脈への取り込みは少し遅れて走るので、間を置いて読み直す
+        remoteChangeObserver = NotificationCenter.default.addObserver(
+            forName: .NSPersistentStoreRemoteChange, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.scheduleReload() }
+        }
+    }
+
+    private func scheduleReload() {
+        reloadTask?.cancel()
+        reloadTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(400))
+            guard !Task.isCancelled else { return }
+            reload()
+        }
+    }
+
+    // 壁を開いた時に呼ぶ。眠っていた間に届いた変更を拾い直す
+    func refresh() {
         reload()
     }
 
@@ -241,6 +220,58 @@ final class PenthouseStore: ObservableObject {
     }
 }
 
+// MARK: - CloudKit のスキーマを作る (開発の時だけ)
+
+#if DEBUG
+extension PenthouseStore {
+    // CloudKit に壁の記録の形 (CD_Clipping) を作る。
+    //
+    // Developer ID のアプリは本番 (Production) 環境に繋がり、本番では記録の形を
+    // その場で作れない。なので一度だけ、開発 (Development) 環境に繋いだ Debug ビルドで
+    // これを走らせて形を作り、CloudKit Dashboard で本番へ出す。手順：
+    //   1. Skyscraper.entitlements に
+    //      com.apple.developer.icloud-container-environment = Development を一時的に足す
+    //   2. スキームの Arguments Passed On Launch に `-PenthouseInitSchema YES` を足して起動
+    //   3. Console.app で "Penthouse CloudKit schema initialized" が出たのを確かめる
+    //   4. CloudKit Dashboard で CD_Clipping ができているのを見て、Deploy Schema Changes
+    //   5. 1 と 2 を元に戻す
+    //
+    // 一時の保存先を作って全項目に値を入れた見本を送り、すぐ捨てる (Apple の勧める手順)。
+    // 本物の壁の保存先を開く前に走らせる (同じ箱に二つの同期役が同時に立たないように)
+    fileprivate static func initializeCloudKitSchemaIfRequested() {
+        guard UserDefaults.standard.bool(forKey: "PenthouseInitSchema") else { return }
+        do {
+            guard let model = NSManagedObjectModel.makeManagedObjectModel(for: [Clipping.self]) else {
+                logger.error("Could not build the Penthouse managed object model")
+                return
+            }
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent("PenthouseSchema-\(UUID().uuidString).store")
+            let description = NSPersistentStoreDescription(url: url)
+            description.cloudKitContainerOptions =
+                NSPersistentCloudKitContainerOptions(containerIdentifier: PenthouseSchema.containerID)
+            description.shouldAddStoreAsynchronously = false
+
+            let container = NSPersistentCloudKitContainer(name: "PenthouseSchema",
+                                                          managedObjectModel: model)
+            container.persistentStoreDescriptions = [description]
+            var loadError: Error?
+            container.loadPersistentStores { _, error in loadError = error }
+            if let loadError { throw loadError }
+
+            try container.initializeCloudKitSchema(options: [])
+            logger.info("Penthouse CloudKit schema initialized")
+
+            for store in container.persistentStoreCoordinator.persistentStores {
+                try container.persistentStoreCoordinator.remove(store)
+            }
+        } catch {
+            logger.error("Could not initialize the Penthouse CloudKit schema: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+}
+#endif
+
 // MARK: - 最上階の部屋
 
 // タブの上に被せて出す (SplitView.swift の PaneContent)。
@@ -262,6 +293,13 @@ struct PenthouseView: View {
     // 壁の外で放した時の「掴んでいる」の残りを片付ける見張り
     @State private var clickMonitor: Any?
 
+    // 「選ぶ」ボタンで選ぶ構えに入っているか。入っている間は押すと印が付く
+    @State private var selecting = false
+    // 印を付けた物 (選ぶ構えでも ⌘クリックでも)。空なら書き出し・共有は全部が相手
+    @State private var selected: Set<UUID> = []
+    // 共有の盤を出す足場 (操作列の「共有」ボタンの裏の NSView)
+    @StateObject private var shareAnchor = PenthouseShareAnchor()
+
     private static let wallSpace = "penthouse.wall"
 
     // 外したばかりの一枚。足元に「取り消す」を出している間だけ持つ
@@ -278,7 +316,10 @@ struct PenthouseView: View {
                 if store.clippings.isEmpty {
                     emptyNote
                 } else {
-                    wall
+                    VStack(spacing: 22) {
+                        toolbar
+                        wall
+                    }
                 }
             }
             .padding(.horizontal, 64)
@@ -291,7 +332,10 @@ struct PenthouseView: View {
         .background(Deco.ink)
         .overlay { LobbyFrame() }
         .overlay(alignment: .bottom) { undoBar }
-        .onAppear(perform: startClickWatch)
+        .onAppear {
+            startClickWatch()
+            store.refresh()
+        }
         .onDisappear(perform: stopClickWatch)
         // 外すたびに札を差し替えて滑らせる。「出ているか」だけを見ていると、
         // 札が出ている間に続けて外した時に動きが付かない
@@ -333,6 +377,79 @@ struct PenthouseView: View {
         }
     }
 
+    // ── 操作列：選ぶ・書き出す・共有 ──
+
+    // 書き出し・共有の相手。印があればその分 (壁の並び順のまま)、無ければ全部
+    private var targets: [Clipping] {
+        guard !selected.isEmpty else { return store.clippings }
+        return store.clippings.filter { selected.contains($0.id) }
+    }
+
+    private var toolbar: some View {
+        HStack(spacing: 10) {
+            if selecting {
+                toolButton("Done", symbol: "checkmark") {
+                    selecting = false
+                    selected.removeAll()
+                }
+            } else {
+                toolButton("Select", symbol: "checkmark.circle") { selecting = true }
+            }
+
+            // 今何が相手なのかを、ここで言っておく
+            Group {
+                if !selected.isEmpty {
+                    Text("\(selected.count) selected")
+                } else if selecting {
+                    Text("Click scraps to choose them.")
+                }
+            }
+            .font(.system(size: 11, design: .serif))
+            .foregroundColor(Deco.dimGold)
+
+            if !selected.isEmpty {
+                toolButton("Deselect All", symbol: "xmark.circle") { selected.removeAll() }
+            }
+
+            Spacer(minLength: 12)
+
+            toolButton("Export PDF…", symbol: "doc.richtext") {
+                PenthouseExport.savePDF(targets)
+            }
+            toolButton("Share…", symbol: "square.and.arrow.up") {
+                PenthouseExport.share(targets, from: shareAnchor.view)
+            }
+            .background(PenthouseShareAnchorView(anchor: shareAnchor))
+        }
+        .frame(maxWidth: 1100)
+    }
+
+    private func toolButton(_ title: LocalizedStringKey, symbol: String,
+                            action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: symbol)
+                Text(title)
+            }
+            .font(.system(size: 11, design: .serif))
+            .tracking(1)
+            .foregroundColor(Deco.gold)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .overlay(Rectangle().stroke(Deco.faintGold, lineWidth: 1))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func toggleSelection(_ id: UUID) {
+        if selected.contains(id) {
+            selected.remove(id)
+        } else {
+            selected.insert(id)
+        }
+    }
+
     private var emptyNote: some View {
         VStack(spacing: 8) {
             Text("Nothing is hanging here yet.")
@@ -353,8 +470,11 @@ struct PenthouseView: View {
             ForEach(store.clippings) { clipping in
                 let lifted = draggingID == clipping.id && dragInside
                 ClippingCard(clipping: clipping,
+                             selecting: selecting,
+                             isSelected: selected.contains(clipping.id),
                              onOpen: { open(clipping) },
                              onView: { viewing = clipping },
+                             onToggleSelect: { toggleSelection(clipping.id) },
                              onRemove: { remove(clipping) })
                     // 掴んでいる間、元の場所は空けておく (行き先が分かるよう点線の枠だけ残す)
                     .opacity(lifted ? 0 : 1)
@@ -448,6 +568,7 @@ struct PenthouseView: View {
     }
 
     private func remove(_ clipping: Clipping) {
+        selected.remove(clipping.id)
         guard let draft = store.remove(clipping) else { return }
         removed = draft
         undoExpiry?.cancel()
@@ -576,12 +697,12 @@ private struct WallDropDelegate: DropDelegate {
 // 外の罫・内の淡い罫・四隅の飾り (入れ子の L 字と段々の階段、CornerOrnament) から成る。
 // 色はカラーテーマの金から取る。仕様書の「黒×金」をそのまま使うと、
 // アイボリーなど明るいテーマの中で額縁だけ浮いてしまうため (Ken の判断)
-private struct ScrapFrame: View {
+struct ScrapFrame: View {
     // マウスが乗っている時は、罫と飾りを少し濃くする
     var highlighted: Bool
-
-    private let innerInset: CGFloat = 5
-    private let corner: CGFloat = 15
+    // 内の罫までの間と、四隅の飾りの大きさ。PDF のページでは大きめにする
+    var innerInset: CGFloat = 5
+    var corner: CGFloat = 15
 
     var body: some View {
         GeometryReader { geo in
@@ -622,9 +743,13 @@ private struct ScrapFrame: View {
 // 文字の切り抜き一枚。カード風に明朝 (セリフ) で組む
 private struct ClippingCard: View {
     let clipping: Clipping
+    // 壁が選ぶ構えに入っているか。入っている間は、どこを押しても印の付け外しになる
+    let selecting: Bool
+    let isSelected: Bool
     let onOpen: () -> Void
     // 画像を押した時。見る窓で大きく広げる
     let onView: () -> Void
+    let onToggleSelect: () -> Void
     let onRemove: () -> Void
 
     @State private var hovering = false
@@ -681,7 +806,29 @@ private struct ClippingCard: View {
         // 額縁の内側の罫と四隅の飾りに中身が掛からないよう、少し広めに空ける
         .padding(24)
         .background(Deco.panel)
-        .overlay { ScrapFrame(highlighted: hovering) }
+        .overlay { ScrapFrame(highlighted: hovering || isSelected) }
+        // 印。選ぶ構えの間は空の丸も出して、押せば付くことを知らせる
+        .overlay(alignment: .topTrailing) {
+            if isSelected || selecting {
+                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 18))
+                    .foregroundStyle(isSelected ? Deco.gold : Deco.dimGold)
+                    .background(Circle().fill(Deco.panel).padding(1))
+                    .offset(x: 7, y: -7)
+                    .allowsHitTesting(false)
+                    .transition(.scale.combined(with: .opacity))
+            }
+        }
+        .animation(.easeOut(duration: 0.15), value: isSelected)
+        .animation(.easeOut(duration: 0.15), value: selecting)
+        // 額縁や余白の所を押した時。選ぶ構えか ⌘クリックなら印の付け外し
+        // (中身の画像・本文・出どころは、それぞれ自分で振り分ける)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if selecting || NSEvent.modifierFlags.contains(.command) {
+                onToggleSelect()
+            }
+        }
         .onHover { h in
             withAnimation(.easeOut(duration: 0.15)) { hovering = h }
         }
@@ -723,6 +870,15 @@ private struct ClippingCard: View {
         }
     }
 
+    // 押した時の振り分け。選ぶ構えの間と ⌘クリックは印の付け外し、それ以外は普段の動き
+    private func tap(_ normal: () -> Void) {
+        if selecting || NSEvent.modifierFlags.contains(.command) {
+            onToggleSelect()
+        } else {
+            normal()
+        }
+    }
+
     private func openForNote() {
         setZoomCursor(false)
         onView()
@@ -750,9 +906,11 @@ private struct ClippingCard: View {
                 .frame(maxWidth: .infinity, maxHeight: Self.maxImageHeight)
                 .contentShape(Rectangle())
                 .onTapGesture {
-                    // 見る窓が上に被さる。虫眼鏡はここで降ろしておく
-                    setZoomCursor(false)
-                    onView()
+                    tap {
+                        // 見る窓が上に被さる。虫眼鏡はここで降ろしておく
+                        setZoomCursor(false)
+                        onView()
+                    }
                 }
                 // 虫眼鏡は SwiftUI の pointerStyle ではなく AppKit の積み重ねで出す。
                 // pointerStyle だと、カードがマウスの下に居るまま消えた時
@@ -806,8 +964,10 @@ private struct ClippingCard: View {
         // 押せば見る窓で大きく読める (メモもそこで書く)
         .contentShape(Rectangle())
         .onTapGesture {
-            setZoomCursor(false)
-            onView()
+            tap {
+                setZoomCursor(false)
+                onView()
+            }
         }
         .onHover { setZoomCursor($0) }
         .help("View")
@@ -816,9 +976,11 @@ private struct ClippingCard: View {
     // 出どころ。押すと元のページへ
     private var sourceLine: some View {
         Button {
-            // 指を外し、SwiftUI が見届けてから向かう (壁ごと消えるので)
-            leaving = true
-            PenthouseCursor.afterLeaving(onOpen)
+            tap {
+                // 指を外し、SwiftUI が見届けてから向かう (壁ごと消えるので)
+                leaving = true
+                PenthouseCursor.afterLeaving(onOpen)
+            }
         } label: {
             VStack(alignment: .leading, spacing: 3) {
                 Text(sourceName)
