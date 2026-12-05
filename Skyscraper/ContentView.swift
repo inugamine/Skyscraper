@@ -1019,6 +1019,8 @@ final class Tab: NSObject, ObservableObject, Identifiable {
     @Published var isPenthouse: Bool = false
     // 切り抜いた合図。増えるたびに枠の隅でエレベーターの針が最上階を指す
     @Published var clipSignal: Int = 0
+    // 直前に飾った一枚。知らせの札のメモ欄は、この一枚にメモを添える
+    private(set) var lastClipID: UUID?
     // 範囲を選ぶ帳 (PenthouseCapture.swift の AreaClipOverlay) を降ろしているか
     @Published var isSelectingArea: Bool = false
     @Published var addressBarFocusTrigger: Int = 0
@@ -1910,8 +1912,9 @@ final class Tab: NSObject, ObservableObject, Identifiable {
         (webView as? SkyscraperWebView)?.hangInPenthouse = { [weak self] text in
             guard let self else { return }
             let url = self.webView.url?.absoluteString ?? self.urlText
-            if PenthouseStore.shared.addText(text, sourceURL: url, sourceTitle: self.pageTitle) {
-                self.clipSignal &+= 1
+            if let id = PenthouseStore.shared.addText(text, sourceURL: url,
+                                                      sourceTitle: self.pageTitle) {
+                self.didHang(id)
             }
         }
         (webView as? SkyscraperWebView)?.hangImageInPenthouse = { [weak self] src, rect in
@@ -2465,13 +2468,20 @@ final class Tab: NSObject, ObservableObject, Identifiable {
                                                              cookies: cookies)
             }
             guard let data = original ?? shot,
-                  PenthouseStore.shared.addImage(data, kind: .image,
-                                                 sourceURL: pageURL, sourceTitle: title) else {
+                  let id = PenthouseStore.shared.addImage(data, kind: .image,
+                                                          sourceURL: pageURL,
+                                                          sourceTitle: title) else {
                 NSSound.beep()
                 return
             }
-            self?.clipSignal &+= 1
+            self?.didHang(id)
         }
+    }
+
+    // 飾れた。知らせの札を出す (札はこの一枚にメモを添えられる)
+    private func didHang(_ id: UUID) {
+        lastClipID = id
+        clipSignal &+= 1
     }
 
     // 範囲を選ぶ帳を降ろす。ロビーや最上階では写す物が無いので降ろさない
@@ -2488,12 +2498,13 @@ final class Tab: NSObject, ObservableObject, Identifiable {
         let title = pageTitle
         Task { @MainActor [weak self] in
             guard let data = await web.snapshotPNG(topLeft: rect),
-                  PenthouseStore.shared.addImage(data, kind: .snapshot,
-                                                 sourceURL: pageURL, sourceTitle: title) else {
+                  let id = PenthouseStore.shared.addImage(data, kind: .snapshot,
+                                                          sourceURL: pageURL,
+                                                          sourceTitle: title) else {
                 NSSound.beep()
                 return
             }
-            self?.clipSignal &+= 1
+            self?.didHang(id)
         }
     }
 

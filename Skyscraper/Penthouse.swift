@@ -16,14 +16,18 @@
 //  ・一覧 (タブの上に被せて出す。下のロビーやページは生きたまま)
 //  ・入口はロビーのビルのてっぺんと、館内案内板 (⌥⌘K) の 3F
 //
-//  額縁と並べ替えとメモ (フェーズ3)、
-//  PDF と AirDrop (フェーズ4) はまだ無い。保存の器だけは先に用意してある
+//  フェーズ3 で足したもの：
+//  ・カードのドラッグで並べ替え (新しく飾った物は先頭)
+//  ・一言メモ。切り抜いた直後の札の欄か、見る窓の下端の欄で書く
+//
+//  額縁 (フェーズ3 の残り) と、PDF・AirDrop (フェーズ4) はまだ無い
 //
 
 import AppKit
 import Combine
 import SwiftData
 import SwiftUI
+import UniformTypeIdentifiers
 import os
 
 // MARK: - 一枚ぶん
@@ -106,7 +110,7 @@ struct ClippingDraft {
 final class PenthouseStore: ObservableObject {
     static let shared = PenthouseStore()
 
-    // 新しい順
+    // 壁の並び順 (position の小さい順)。新しく飾った物は先頭に来る
     @Published private(set) var clippings: [Clipping] = []
 
     private let container: ModelContainer?
@@ -133,25 +137,61 @@ final class PenthouseStore: ObservableObject {
 
     private var context: ModelContext? { container?.mainContext }
 
-    // 選んだ文字を一枚飾る。前後の空白だけ落とす (中の改行は組版に要る)
+    // 新しく飾る物の並び位置。今の先頭より一つ前 (壁の一番上)
+    private var topPosition: Double {
+        (clippings.map(\.position).min() ?? 0) - 1
+    }
+
+    // 選んだ文字を一枚飾る。前後の空白だけ落とす (中の改行は組版に要る)。
+    // 飾れたらその一枚の id を返す (知らせの札がメモを添えるのに使う)
     @discardableResult
-    func addText(_ text: String, sourceURL: String, sourceTitle: String) -> Bool {
+    func addText(_ text: String, sourceURL: String, sourceTitle: String) -> UUID? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let context else { return false }
-        context.insert(Clipping(kind: .text, text: trimmed,
-                                sourceURL: sourceURL, sourceTitle: sourceTitle))
-        return save()
+        guard !trimmed.isEmpty, let context else { return nil }
+        let clipping = Clipping(kind: .text, text: trimmed,
+                                sourceURL: sourceURL, sourceTitle: sourceTitle,
+                                position: topPosition)
+        context.insert(clipping)
+        return save() ? clipping.id : nil
     }
 
     // 画像を一枚飾る (image は元の画像ファイル、snapshot は写したページの一部)。
     // 中身はそのまま持つ。元ページが消えても残るように
     @discardableResult
     func addImage(_ data: Data, kind: ClippingKind,
-                  sourceURL: String, sourceTitle: String) -> Bool {
-        guard kind != .text, !data.isEmpty, let context else { return false }
-        context.insert(Clipping(kind: kind, imageData: data,
-                                sourceURL: sourceURL, sourceTitle: sourceTitle))
-        return save()
+                  sourceURL: String, sourceTitle: String) -> UUID? {
+        guard kind != .text, !data.isEmpty, let context else { return nil }
+        let clipping = Clipping(kind: kind, imageData: data,
+                                sourceURL: sourceURL, sourceTitle: sourceTitle,
+                                position: topPosition)
+        context.insert(clipping)
+        return save() ? clipping.id : nil
+    }
+
+    // 一言メモを書く・直す。前後の空白は落とし、空なら消す
+    func setNote(_ note: String, for id: UUID) {
+        guard let clipping = clippings.first(where: { $0.id == id }) else { return }
+        let trimmed = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard clipping.note != trimmed else { return }
+        clipping.note = trimmed
+        save()
+    }
+
+    // 並べ替え。id の一枚を targetID の居た場所へ動かす
+    // (下へ動かせば相手の後ろ、上へ動かせば相手の前に入る)。
+    // 動かしたら壁全体の並び位置を 0, 1, 2… と振り直す。
+    // フェーズ2 までの切り抜きは全部 0 なので、最初の並べ替えで今の見た目のまま番号が付く
+    func move(_ id: UUID, to targetID: UUID) {
+        guard id != targetID,
+              let from = clippings.firstIndex(where: { $0.id == id }),
+              let to = clippings.firstIndex(where: { $0.id == targetID }) else { return }
+        var order = clippings
+        let moved = order.remove(at: from)
+        order.insert(moved, at: to)
+        for (index, clipping) in order.enumerated() {
+            clipping.position = Double(index)
+        }
+        save()
     }
 
     // 壁から外す。取り消し用の控えを返す
@@ -190,8 +230,10 @@ final class PenthouseStore: ObservableObject {
 
     private func reload() {
         guard let context else { return }
+        // 並び位置の順。同じ位置 (フェーズ2 までの切り抜きは全部 0) の間は新しい順
         let descriptor = FetchDescriptor<Clipping>(
-            sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
+            sortBy: [SortDescriptor(\.position),
+                     SortDescriptor(\.createdAt, order: .reverse)]
         )
         clippings = (try? context.fetch(descriptor)) ?? []
     }
@@ -205,8 +247,20 @@ struct PenthouseView: View {
     @ObservedObject var tab: Tab
     @ObservedObject private var store = PenthouseStore.shared
 
-    // 大きく広げて見ている一枚 (画像・範囲の写し)
+    // 大きく広げて見ている一枚
     @State private var viewing: Clipping?
+    // ドラッグで動かしている一枚
+    @State private var draggingID: UUID?
+    // 掴んだ物が壁の上にあるか。ある間だけ、元の場所を空けて見せる
+    @State private var dragInside = false
+    // 直前に入れ替えた時刻。入れ替えの動きが終わるまでは次を受けない (行ったり来たりを防ぐ)
+    @State private var lastMove = Date.distantPast
+    // 各カードの壁の上での位置。重なった相手を探すのに使う
+    @State private var cardFrames: [UUID: CGRect] = [:]
+    // 壁の外で放した時の「掴んでいる」の残りを片付ける見張り
+    @State private var clickMonitor: Any?
+
+    private static let wallSpace = "penthouse.wall"
 
     // 外したばかりの一枚。足元に「取り消す」を出している間だけ持つ
     @State private var removed: ClippingDraft?
@@ -235,6 +289,8 @@ struct PenthouseView: View {
         .background(Deco.ink)
         .overlay { LobbyFrame() }
         .overlay(alignment: .bottom) { undoBar }
+        .onAppear(perform: startClickWatch)
+        .onDisappear(perform: stopClickWatch)
         // 外すたびに札を差し替えて滑らせる。「出ているか」だけを見ていると、
         // 札が出ている間に続けて外した時に動きが付かない
         .animation(.easeOut(duration: 0.25), value: removed?.id)
@@ -288,19 +344,52 @@ struct PenthouseView: View {
         .padding(.top, 40)
     }
 
-    // 最初は素直な格子。自由配置と額縁はフェーズ3
+    // 石畳み。列ごとに上から詰め、次の一枚は一番短い列に置く。
+    // 一枚ずつ自分の高さのままで、行に揃えないので隙間が出ない
     private var wall: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 240, maximum: 340),
-                                     spacing: 22, alignment: .top)],
-                  spacing: 22) {
+        MasonryLayout(minColumnWidth: 240, maxColumnWidth: 340, spacing: 22) {
             ForEach(store.clippings) { clipping in
+                let lifted = draggingID == clipping.id && dragInside
                 ClippingCard(clipping: clipping,
                              onOpen: { open(clipping) },
                              onView: { viewing = clipping },
                              onRemove: { remove(clipping) })
+                    // 掴んでいる間、元の場所は空けておく (行き先が分かるよう点線の枠だけ残す)
+                    .opacity(lifted ? 0 : 1)
+                    .overlay {
+                        if lifted {
+                            Rectangle()
+                                .stroke(Deco.faintGold,
+                                        style: StrokeStyle(lineWidth: 1, dash: [4, 4]))
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .onGeometryChange(for: CGRect.self) {
+                        $0.frame(in: .named(Self.wallSpace))
+                    } action: { frame in
+                        cardFrames[clipping.id] = frame
+                    }
+                    // 掴んで動かす (ブックマークの帯と同じく、印として id の文字を運ぶ)
+                    .onDrag {
+                        draggingID = clipping.id
+                        return NSItemProvider(object: clipping.id.uuidString as NSString)
+                    }
             }
         }
         .frame(maxWidth: 1100)
+        .coordinateSpace(name: Self.wallSpace)
+        // 落とし先はカードごとではなく壁一枚で受ける。
+        // SwiftUI のドラッグには「どこにも落とされなかった」を知る手段が無い
+        // (TabTearOff.swift を参照) が、壁一枚なら「壁から出た」は分かる。
+        // 出たら元の場所を見せ直すので、外で放しても、やめても、カードは消えたままにならない
+        .onDrop(of: [.text], delegate: WallDropDelegate(
+            dragging: $draggingID,
+            inside: $dragInside,
+            lastMove: $lastMove,
+            target: { point in
+                cardFrames.first(where: { $0.value.contains(point) })?.key
+            }
+        ))
     }
 
     @ViewBuilder
@@ -324,6 +413,29 @@ struct PenthouseView: View {
             .id(removed.id)
             .transition(.opacity.combined(with: .move(edge: .bottom)))
         }
+    }
+
+    // 壁の外で放すと、SwiftUI からは何の知らせも来ず「掴んでいる」が残る。
+    // 次にどこかが押されたなら、そのドラッグはもう終わっている (掴んだままでは押せない)
+    // ので、そこで片付ける。
+    //
+    // 「マウスが動いたら」で片付けるのは駄目だった。入れ替えでカードが
+    // カーソルの下を動くと、SwiftUI はドラッグの最中でも乗り直しを知らせてくるので、
+    // 一度入れ替えた途端に掴んでいる印が消えて、それ以上動かせなくなった (Ken が実機で確認)
+    private func startClickWatch() {
+        guard clickMonitor == nil else { return }
+        clickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { event in
+            if draggingID != nil {
+                draggingID = nil
+                dragInside = false
+            }
+            return event
+        }
+    }
+
+    private func stopClickWatch() {
+        if let clickMonitor { NSEvent.removeMonitor(clickMonitor) }
+        clickMonitor = nil
     }
 
     // 元のページへ。このタブで開くので、そのまま下の階へ降りる
@@ -350,6 +462,111 @@ struct PenthouseView: View {
         undoExpiry?.cancel()
         store.restore(draft)
         removed = nil
+    }
+}
+
+// 石畳みの並べ方。
+//
+// 列の数は幅から決める (一列 240〜340pt)。上限の幅で収まらない時は列を増やし、
+// 余った幅は両脇に振り分けて真ん中に寄せる。
+// 並び順 (clippings の順) に、その時いちばん短い列の下へ積んでいく。
+// 遅延描画 (Lazy) ではないが、壁に掛ける程度の枚数なら困らない
+private struct MasonryLayout: Layout {
+    var minColumnWidth: CGFloat
+    var maxColumnWidth: CGFloat
+    var spacing: CGFloat
+
+    private struct Arrangement {
+        var columnWidth: CGFloat
+        var contentWidth: CGFloat
+        var height: CGFloat
+        var frames: [CGRect]   // 中身の左上を原点にした各枚の位置
+    }
+
+    private func arrange(width: CGFloat, subviews: Subviews) -> Arrangement {
+        let count = max(1, Int((width + spacing) / (minColumnWidth + spacing)))
+        let columnWidth = max(1, min(maxColumnWidth,
+                                     (width - spacing * CGFloat(count - 1)) / CGFloat(count)))
+        var heights = Array(repeating: CGFloat(0), count: count)
+        var frames: [CGRect] = []
+        frames.reserveCapacity(subviews.count)
+        for subview in subviews {
+            let column = heights.indices.min(by: { heights[$0] < heights[$1] }) ?? 0
+            let size = subview.sizeThatFits(ProposedViewSize(width: columnWidth, height: nil))
+            frames.append(CGRect(x: CGFloat(column) * (columnWidth + spacing),
+                                 y: heights[column],
+                                 width: columnWidth, height: size.height))
+            heights[column] += size.height + spacing
+        }
+        let height = max((heights.max() ?? 0) - spacing, 0)
+        let contentWidth = columnWidth * CGFloat(count) + spacing * CGFloat(count - 1)
+        return Arrangement(columnWidth: columnWidth, contentWidth: contentWidth,
+                           height: height, frames: frames)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.width ?? (maxColumnWidth * 3 + spacing * 2)
+        let arrangement = arrange(width: width, subviews: subviews)
+        return CGSize(width: width, height: arrangement.height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize,
+                       subviews: Subviews, cache: inout ()) {
+        let arrangement = arrange(width: bounds.width, subviews: subviews)
+        // 余った幅は両脇へ
+        let left = bounds.minX + max(0, (bounds.width - arrangement.contentWidth) / 2)
+        for (subview, frame) in zip(subviews, arrangement.frames) {
+            subview.place(at: CGPoint(x: left + frame.minX, y: bounds.minY + frame.minY),
+                          anchor: .topLeading,
+                          proposal: ProposedViewSize(width: frame.width, height: frame.height))
+        }
+    }
+}
+
+// 壁一枚ぶんの落とし先。掴んだ一枚が別のカードに重なったら、そこへ動かす。
+// 動かすたびに保存するので、壁の外で放しても並びはそのまま残る
+private struct WallDropDelegate: DropDelegate {
+    @Binding var dragging: UUID?
+    @Binding var inside: Bool
+    @Binding var lastMove: Date
+    // 壁の上の位置から、そこにあるカードを探す
+    let target: (CGPoint) -> UUID?
+
+    // 入れ替えの動きの長さ。この間は次の入れ替えを受けない
+    private static let moveDuration: TimeInterval = 0.22
+
+    // 壁の中で掴んだ物だけ受ける (ページの文字などを落とされても動かない)
+    func validateDrop(info: DropInfo) -> Bool { dragging != nil }
+
+    func dropEntered(info: DropInfo) {
+        inside = true
+        follow(info)
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        follow(info)
+        return DropProposal(operation: .move)
+    }
+
+    // 壁から出た (外へ持ち出した、Esc でやめた)。元の場所を見せ直す
+    func dropExited(info: DropInfo) {
+        inside = false
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        dragging = nil
+        inside = false
+        return true
+    }
+
+    private func follow(_ info: DropInfo) {
+        guard let dragging,
+              Date().timeIntervalSince(lastMove) > Self.moveDuration,
+              let over = target(info.location), over != dragging else { return }
+        lastMove = Date()
+        withAnimation(.easeInOut(duration: Self.moveDuration)) {
+            PenthouseStore.shared.move(dragging, to: over)
+        }
     }
 }
 
@@ -393,6 +610,21 @@ private struct ClippingCard: View {
                 imageBody
             }
 
+            // 一言メモ。引用符を添えて、斜体で控えめに
+            if !clipping.note.isEmpty {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: "text.quote")
+                        .font(.system(size: 9))
+                        .foregroundColor(Deco.gold)
+                    Text(clipping.note)
+                        .font(.system(size: 12, design: .serif))
+                        .italic()
+                        .foregroundColor(Deco.dimGold)
+                        .lineLimit(4)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+
             Rectangle().fill(Deco.faintGold).frame(width: 28, height: 1)
 
             sourceLine
@@ -417,6 +649,12 @@ private struct ClippingCard: View {
         .contextMenu {
             Button("Open Original Page", action: onOpen)
                 .disabled(clipping.sourceURL.isEmpty)
+            // メモは見る窓の下端で書く
+            if clipping.note.isEmpty {
+                Button("Add Note…") { openForNote() }
+            } else {
+                Button("Edit Note…") { openForNote() }
+            }
             if clipping.kind == .text {
                 Button("Copy Text") {
                     let pb = NSPasteboard.general
@@ -435,6 +673,11 @@ private struct ClippingCard: View {
             Divider()
             Button("Remove from Penthouse", role: .destructive, action: onRemove)
         }
+    }
+
+    private func openForNote() {
+        setZoomCursor(false)
+        onView()
     }
 
     // 虫眼鏡を積む・降ろす。二重に積んだり、積んでいないのに降ろしたりしない
@@ -512,6 +755,14 @@ private struct ClippingCard: View {
             }
             .animation(.easeOut(duration: 0.2), value: atEnd)
         }
+        // 押せば見る窓で大きく読める (メモもそこで書く)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            setZoomCursor(false)
+            onView()
+        }
+        .onHover { setZoomCursor($0) }
+        .help("View")
     }
 
     // 出どころ。押すと元のページへ
@@ -542,9 +793,10 @@ private struct ClippingCard: View {
 
 // MARK: - 見る窓
 
-// 画像・範囲の写しを大きく広げて見る、壁の上の窓。
-// 窓に収まる物は元の大きさで、収まらない物はまず窓に合わせて縮めて出し、
-// 「Actual Size」で元の大きさにして縦横に転がせる。画像を二度押しでも切り替わる。
+// 切り抜きを大きく広げて見る、壁の上の窓。下端の欄で一言メモを書く・直す。
+// 画像・範囲の写しは、窓に収まる物は元の大きさで、収まらない物はまず窓に合わせて
+// 縮めて出し、「Actual Size」で元の大きさにして縦横に転がせる。画像を二度押しでも切り替わる。
+// 文字は大きめに組み直して、転がして読む。
 // 閉じ方は Esc、外側を押す、× (覗き窓 Peek.swift と同じ)
 private struct ClippingViewer: View {
     let clipping: Clipping
@@ -557,9 +809,14 @@ private struct ClippingViewer: View {
     // 元の大きさで見ているか。窓に収まる物は、これに関係なく元の大きさ
     @State private var actualSize = false
     @State private var escMonitor: Any?
+    // メモ欄の中身。閉じる時と ↩ で預ける
+    @State private var noteText = ""
 
     // 絵の周りの余白
     private static let inset: CGFloat = 20
+    // 見出しの丈 (罫を含む) と、メモ欄の丈 (罫を含む)
+    private static let headerHeight: CGFloat = 47
+    private static let noteHeight: CGFloat = 49
 
     private var sourceName: String {
         if !clipping.sourceTitle.isEmpty { return clipping.sourceTitle }
@@ -574,14 +831,23 @@ private struct ClippingViewer: View {
                 .onTapGesture(perform: onClose)
 
             GeometryReader { geo in
-                // 見出しの丈 (罫を含む) を引いた、絵を置ける広さ
-                let area = CGSize(width: geo.size.width, height: max(geo.size.height - 47, 0))
+                // 見出しとメモ欄の丈を引いた、中身を置ける広さ
+                let area = CGSize(width: geo.size.width,
+                                  height: max(geo.size.height - Self.headerHeight - Self.noteHeight, 0))
                 VStack(spacing: 0) {
                     header(area: area)
                     Rectangle().fill(Deco.faintGold).frame(height: 1)
-                    picture(in: area)
-                        .frame(width: area.width, height: area.height)
-                        .clipped()
+                    Group {
+                        if clipping.kind == .text {
+                            textContent
+                        } else {
+                            picture(in: area)
+                        }
+                    }
+                    .frame(width: area.width, height: area.height)
+                    .clipped()
+                    Rectangle().fill(Deco.faintGold).frame(height: 1)
+                    noteBar
                 }
             }
             .background(Deco.ink)
@@ -596,11 +862,55 @@ private struct ClippingViewer: View {
             image = clipping.imageData.flatMap { NSImage(data: $0) }
         }
         .onAppear {
+            noteText = clipping.note
             startEscWatch()
             // 押したカードの虫眼鏡が窓の上に残らないように
             PenthouseCursor.reset()
         }
-        .onDisappear(perform: stopEscWatch)
+        .onDisappear {
+            stopEscWatch()
+            // Esc・外側・× のどれで閉じても、書いた分は預ける
+            saveNote()
+        }
+    }
+
+    // 文字の切り抜き。読みやすい幅に収めて、大きめの明朝で組む。選んでコピーもできる
+    private var textContent: some View {
+        ScrollView {
+            Text(clipping.text ?? "")
+                .font(.system(size: 17, design: .serif))
+                .lineSpacing(8)
+                .foregroundColor(Deco.cream)
+                .textSelection(.enabled)
+                .frame(maxWidth: 680, alignment: .leading)
+                .padding(.horizontal, 36)
+                .padding(.vertical, 32)
+                .frame(maxWidth: .infinity)
+        }
+    }
+
+    // 一言メモの欄
+    private var noteBar: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "text.quote")
+                .font(.system(size: 11))
+                .foregroundColor(Deco.dimGold)
+            TextField(text: $noteText,
+                      prompt: Text("Add a note…").foregroundStyle(Deco.dimGold)) {
+                Text("Note")
+            }
+            .textFieldStyle(.plain)
+            .font(.system(size: 13, design: .serif))
+            .foregroundColor(Deco.cream)
+            .onSubmit(saveNote)
+        }
+        .padding(.horizontal, 16)
+        .frame(height: Self.noteHeight - 1)
+        .background(Deco.panel)
+    }
+
+    private func saveNote() {
+        PenthouseStore.shared.setNote(noteText, for: clipping.id)
     }
 
     // 窓に合わせた時の倍率。元より大きくはしない
@@ -738,7 +1048,10 @@ private struct ClippingViewer: View {
 
 // MARK: - 切り抜いた知らせ
 
-// 切り抜くと、枠の右上でエレベーターの針が最上階まで振れて消える。
+// 切り抜くと、枠の右上でエレベーターの針が最上階まで振れる。
+// 札の下にはメモ欄があり、その場で一言添えられる。
+// 触らなければ数秒で消える。欄を押したら、書き終えるまで (↩ か、他所を押すまで) 残る。
+// Esc は書きかけを捨てて閉じる。
 // 文字盤は ElevatorDial.swift の部品を借りる
 struct PenthouseClipBadge: View {
     @ObservedObject var tab: Tab
@@ -746,51 +1059,142 @@ struct PenthouseClipBadge: View {
     @State private var shown = false
     @State private var needle: Double = 0
     @State private var hideTask: Task<Void, Never>?
+    // メモを添える相手 (直前に飾った一枚)
+    @State private var targetID: UUID?
+    @State private var note = ""
+    @State private var hovering = false
+    @FocusState private var noteFocused: Bool
+
+    // 触らなかった時に札が残る長さ
+    private static let lingering: Duration = .seconds(4)
 
     var body: some View {
-        HStack(spacing: 9) {
-            ZStack {
-                DialFace()
-                    .stroke(Deco.faintGold, lineWidth: 1)
-                DialTicks()
-                    .stroke(Deco.dimGold, style: StrokeStyle(lineWidth: 1, lineCap: .round))
-                DialNeedle(value: needle)
-                    .stroke(Deco.gold, style: StrokeStyle(lineWidth: 1.4, lineCap: .round))
-                DialHub()
-                    .fill(Deco.gold)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 9) {
+                ZStack {
+                    DialFace()
+                        .stroke(Deco.faintGold, lineWidth: 1)
+                    DialTicks()
+                        .stroke(Deco.dimGold, style: StrokeStyle(lineWidth: 1, lineCap: .round))
+                    DialNeedle(value: needle)
+                        .stroke(Deco.gold, style: StrokeStyle(lineWidth: 1.4, lineCap: .round))
+                    DialHub()
+                        .fill(Deco.gold)
+                }
+                .frame(width: 26, height: 15)
+                Text("Hung in the Penthouse")
+                    .font(.system(size: 11, design: .serif))
+                    .tracking(1)
+                    .foregroundColor(Deco.cream)
             }
-            .frame(width: 26, height: 15)
-            Text("Hung in the Penthouse")
-                .font(.system(size: 11, design: .serif))
-                .tracking(1)
+
+            HStack(spacing: 6) {
+                TextField(text: $note,
+                          prompt: Text("Add a note…").foregroundStyle(Deco.dimGold)) {
+                    Text("Note")
+                }
+                .textFieldStyle(.plain)
+                .font(.system(size: 12, design: .serif))
                 .foregroundColor(Deco.cream)
+                .focused($noteFocused)
+                .onSubmit(commit)
+                .onExitCommand(perform: discard)
+                Image(systemName: "return")
+                    .font(.system(size: 9))
+                    .foregroundColor(Deco.dimGold)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(Deco.field)
+            .overlay(Rectangle().stroke(noteFocused ? Deco.gold : Deco.faintGold, lineWidth: 1))
         }
+        .frame(width: 250, alignment: .leading)
         .padding(.horizontal, 12)
-        .padding(.vertical, 7)
+        .padding(.vertical, 9)
         .background(Deco.panel)
         .overlay(Rectangle().stroke(Deco.gold.opacity(0.6), lineWidth: 1))
         .opacity(shown ? 1 : 0)
         .offset(y: shown ? 0 : -6)
         .padding(.top, 14)
         .padding(.trailing, 16)
-        .allowsHitTesting(false)
+        // 見えている間だけ触れる。消えている時はページの邪魔をしない
+        .allowsHitTesting(shown)
         .accessibilityHidden(!shown)
+        // マウスが乗っている間は消さない
+        .onHover { inside in
+            hovering = inside
+            if inside { hideTask?.cancel() } else { scheduleHide() }
+        }
+        .onChange(of: noteFocused) { _, focused in
+            if focused {
+                hideTask?.cancel()
+            } else {
+                // 他所を押して欄を離れた。書いた分は預けて、すぐ畳む
+                saveNote()
+                scheduleHide(after: .milliseconds(600))
+            }
+        }
         .onChange(of: tab.clipSignal) { _, _ in play() }
+        // 別のタブへ移るなどで札ごと消える時も、書いた分は預ける
+        .onDisappear { saveNote() }
     }
 
     private func play() {
-        hideTask?.cancel()
+        // 前の一枚に書きかけのメモがあれば、先に預けておく
+        saveNote()
+        targetID = tab.lastClipID
         withAnimation(.easeOut(duration: 0.2)) { shown = true }
         // 一階から最上階へ
         withAnimation(.easeInOut(duration: 0.7).delay(0.1)) { needle = 1 }
+        scheduleHide()
+    }
+
+    // 少し置いて札を畳む。乗っている間・書いている間は畳まない
+    private func scheduleHide(after delay: Duration = lingering) {
+        hideTask?.cancel()
+        guard shown, !hovering, !noteFocused else { return }
         hideTask = Task { @MainActor in
-            try? await Task.sleep(for: .seconds(1.8))
+            try? await Task.sleep(for: delay)
             guard !Task.isCancelled else { return }
-            withAnimation(.easeIn(duration: 0.4)) { shown = false }
-            try? await Task.sleep(for: .seconds(0.45))
+            hide()
+        }
+    }
+
+    private func hide() {
+        hideTask?.cancel()
+        withAnimation(.easeIn(duration: 0.4)) { shown = false }
+        hideTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(450))
             guard !Task.isCancelled else { return }
             // 見えなくなってから一階へ戻しておく。次の知らせでまた振れるように
             needle = 0
         }
+    }
+
+    // ↩：預けて閉じ、ページへ焦点を返す (続けてスペースで送ったりできるように)
+    private func commit() {
+        saveNote()
+        leaveField()
+        hide()
+    }
+
+    // Esc：書きかけを捨てて閉じる
+    private func discard() {
+        note = ""
+        leaveField()
+        hide()
+    }
+
+    private func leaveField() {
+        noteFocused = false
+        tab.webView.window?.makeFirstResponder(tab.webView)
+    }
+
+    // 書いた分を、直前に飾った一枚へ預ける。預けたら欄は空にする (二重に預けない)
+    private func saveNote() {
+        guard let targetID,
+              !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        PenthouseStore.shared.setNote(note, for: targetID)
+        note = ""
     }
 }
