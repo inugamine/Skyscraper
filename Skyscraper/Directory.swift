@@ -223,8 +223,8 @@ enum Directory {
     static func actions(_ context: DirectoryContext) -> [DirectoryEntry] {
         let manager = context.manager
         let tab = manager.selectedTab
-        // ロビー (新規タブの盤) ではページに働きかける操作を出さない
-        let page = (tab?.isHome == false) ? tab : nil
+        // ロビー (新規タブの盤) と最上階 (Penthouse) では、ページに働きかける操作を出さない
+        let page = (tab?.isHome == false && tab?.isPenthouse == false) ? tab : nil
         var list: [DirectoryEntry] = []
 
         list.append(action("New Tab", symbol: "plus.square", shortcut: "⌘T") {
@@ -249,6 +249,16 @@ enum Directory {
             list.append(action("Move Tab to New Window", symbol: "macwindow.badge.plus") {
                 manager.moveSelectedTabToNewWindow()
             })
+            // 最上階 (Penthouse.swift)。今のタブの中身が切り替わる
+            if tab.isPenthouse {
+                list.append(action("Leave Penthouse", symbol: "arrow.down.to.line") {
+                    tab.leavePenthouse()
+                })
+            } else {
+                list.append(action("Go Up to Penthouse", symbol: "building.2") {
+                    tab.enterPenthouse()
+                })
+            }
         }
 
         if let page {

@@ -362,7 +362,7 @@ private struct TabWebSlot: View {
         // 顛末書やロビーを出している間は WebView を伏せる。
         // 上に重ねて隠すのではなく引っ込めるのは、AppKit のビューと
         // SwiftUI の重なり順を当てにしないため
-        let showsWeb = onScreen && !tab.isHome && tab.loadError == nil
+        let showsWeb = onScreen && !tab.isHome && !tab.isPenthouse && tab.loadError == nil
         // 小窓に出ているタブは、ここで WebView を作らない。
         // 作ると mount が小窓から WebView を引き抜く (FloatingWindow.swift)
         if tab.isFloating {
@@ -391,6 +391,8 @@ private struct PaneHoverBar: View {
         Color.clear
             .allowsHitTesting(false)
             .linkHoverBar(tab.hoveredLink, flipped: tab.hoverFlipped)
+            // 切り抜いた知らせ (Penthouse.swift)。これもクリックを受けない
+            .overlay(alignment: .topTrailing) { PenthouseClipBadge(tab: tab) }
     }
 }
 
@@ -403,7 +405,10 @@ private struct PaneContent: View {
 
     var body: some View {
         Group {
-            if tab.isFloating {
+            // 最上階 (Penthouse.swift) は何の上にでも被せる。下りれば元の姿に戻る
+            if tab.isPenthouse {
+                PenthouseView(tab: tab)
+            } else if tab.isFloating {
                 FloatingPlaceholder {
                     FloatingPlayer.shared.returnToTab()
                 }
