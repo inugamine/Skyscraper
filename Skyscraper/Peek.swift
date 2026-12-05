@@ -151,6 +151,14 @@ struct PeekOverlay: View {
 // MARK: - 長押し
 
 // リンクを押さえたまま少し待つと、⌥クリックと同じ覗き窓が開く。
+// Force Touch のトラックパッドなら、強く押し込んだ時点ですぐ開く。
+//
+// ── WebKit 標準の覗き窓は止める ──
+// 強く押し込むと、WebKit は自前のリンクの下見 (immediate action) を出す。
+// これが長押しとぶつかるので、リンクの上でだけ webkitmouseforcewillbegin を
+// preventDefault して黙らせる (Apple が案内している正規の止め方)。
+// allowsLinkPreview = false で丸ごと切らないのは、単語の上での「調べる」
+// (辞書) やデータ検出まで消えてしまうからだ。
 //
 // ── なぜ JS で拾うのか ──
 // native で mouseDown を見張ると、押された所がリンクかどうかを
@@ -238,6 +246,24 @@ enum PeekLongPress {
             }
         };
 
+        // 覗き窓で開ける飛び先か。⌥クリックと同じく http(s) に限る
+        const peekable = (anchor) => {
+            if (!anchor) { return null; }
+            const href = hrefOf(anchor);
+            return (href && /^https?:/i.test(href)) ? href : null;
+        };
+
+        // 覗き窓を開く。長押しが満ちた時と、強く押し込んだ時の両方がここへ来る。
+        // 押している間にページが href を書き換えることがある
+        // (検索結果の飛び先の差し替えなど) ので、読むのはこの時点
+        const fire = (anchor) => {
+            cancel();
+            const href = peekable(anchor);
+            if (!href) { return; }
+            swallowUntil = Date.now() + 3000;
+            window.webkit?.messageHandlers?.skyscraperPeekPress?.postMessage({ href: href });
+        };
+
         document.addEventListener('mousedown', (event) => {
             cancel();
             // 左ボタンだけ。修飾キー付きはそれぞれの役目 (⌘ = 新規タブ、⌥ = 覗き窓、
@@ -250,13 +276,26 @@ enum PeekLongPress {
             startY = event.screenY;
             timer = setTimeout(() => {
                 timer = null;
-                // 押している間にページが href を書き換えることがある
-                // (検索結果の飛び先の差し替えなど) ので、読むのは満ちた時
-                const href = hrefOf(anchor);
-                if (!href || !/^https?:/i.test(href)) { return; }
-                swallowUntil = Date.now() + 3000;
-                window.webkit?.messageHandlers?.skyscraperPeekPress?.postMessage({ href: href });
+                fire(anchor);
             }, HOLD_MS);
+        }, true);
+
+        // ── 強い押し込み (Force Touch) ──
+        //
+        // 前触れ (mousedown より先に来る) で、リンクの上なら WebKit の下見を止める。
+        // リンク以外 (単語・住所・日付など) は素通しして「調べる」を残す
+        document.addEventListener('webkitmouseforcewillbegin', (event) => {
+            if (peekable(anchorFrom(event))) {
+                event.preventDefault();
+            }
+        }, true);
+
+        // 押し込みきった所で、長押しを待たずに開く
+        document.addEventListener('webkitmouseforcedown', (event) => {
+            if (event.metaKey || event.altKey || event.ctrlKey || event.shiftKey) { return; }
+            const anchor = anchorFrom(event);
+            if (!peekable(anchor)) { return; }
+            fire(anchor);
         }, true);
 
         document.addEventListener('mousemove', (event) => {
