@@ -7,6 +7,26 @@
     <language>en</language>
 
     <item>
+      <title>Version 1.44</title>
+      <pubDate>Sat, 05 Dec 2026 15:44:52 +0900</pubDate>
+      <sparkle:version>44</sparkle:version>
+      <sparkle:shortVersionString>1.44</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>26.5</sparkle:minimumSystemVersion>
+      <description><![CDATA[
+        <h2>Skyscraper 1.44</h2>
+        <ul>
+          <li>リンクを長押し(トラックパッドでは強く押し込むことでも)することで覗き窓で表示できるようになりました。(option + クリックも健在です)</li>
+          <li>You can now view a preview by long-pressing a link (or pressing firmly on the trackpad). (The Option + Click shortcut still works, too.)</li>
+          <li>最上階に Penthouse を増築しました。好きなものを、好きなだけ飾れます。最上階へお越しください。</li>
+          <li>We've added a penthouse on the top floor. You can decorate it however you like, with as many of your favorite things as you want. Please come up to the top floor.</li>
+        </ul>
+      ]]></description>
+      <enclosure
+        url="https://github.com/inugamine/Skyscraper/releases/download/v1.44/Skyscraper-1.44.zip"
+        sparkle:edSignature="w8K/zOxgkjOW6+Z8lm4RnTV2FZcg5WtnhA2ZHvdP7vtO6e0VUyb975G8p9sdrUYXMCE3xMsWkl8NBgelQbPLDA=="
+        length="14017321"
+        type="application/octet-stream" />
+    </item>    <item>
       <title>Version 1.43</title>
       <pubDate>Sat, 05 Dec 2026 14:50:08 +0900</pubDate>
       <sparkle:version>43</sparkle:version>
