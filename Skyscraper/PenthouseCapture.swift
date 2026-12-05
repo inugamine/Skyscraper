@@ -115,12 +115,10 @@ extension SkyscraperWebView {
         let config = WKSnapshotConfiguration()
         config.rect = target
         config.afterScreenUpdates = true
-        return await withCheckedContinuation { continuation in
-            takeSnapshot(with: config) { image, _ in
-                // NSImage は Sendable でないので、ここで PNG の素のデータにしてから渡す
-                continuation.resume(returning: image.flatMap(Self.pngData(of:)))
-            }
-        }
+        // 待てる版を使う。終わったら呼ぶ版の受け口はメインスレッドの外の扱いになり、
+        // そこから PNG にする (メインスレッドの仕事) と Swift に咎められる
+        guard let image = try? await takeSnapshot(configuration: config) else { return nil }
+        return Self.pngData(of: image)
     }
 
     private static func pngData(of image: NSImage) -> Data? {

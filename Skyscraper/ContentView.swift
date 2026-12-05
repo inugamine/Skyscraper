@@ -2674,7 +2674,9 @@ final class Tab: NSObject, ObservableObject, Identifiable {
         Task { @MainActor [weak self] in
             guard let self else { return }
             await self.recordReaderProgress(forKey: key, lastSaved: nil)
-            self.webView.evaluateJavaScript(Reader.exitJS, completionHandler: nil)
+            // 剥がし終えるまで待ってから準備中を下ろす (待てる版。結果は使わない)。
+            // 終わったら呼ぶ版は async の中で使うと Swift に咎められる
+            _ = try? await self.webView.evaluateJavaScript(Reader.exitJS, in: nil, contentWorld: .page)
             self.isReaderPreparing = false
         }
     }
