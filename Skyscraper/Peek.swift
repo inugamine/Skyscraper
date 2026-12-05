@@ -2,7 +2,7 @@
 //  Peek.swift
 //  Skyscraper
 //
-//  覗き窓。⌥クリックしたリンクを、タブを増やさず今のページの上に浮かべて見る。
+//  覗き窓。⌥クリック (または長押し) したリンクを、タブを増やさず今のページの上に浮かべて見る。
 //
 //  ── 中身は本物のタブ ──
 //  覗き窓の中身は TabManager.makeTab で作った Tab そのもので、
@@ -145,5 +145,162 @@ struct PeekOverlay: View {
     private func stopEscWatch() {
         if let escMonitor { NSEvent.removeMonitor(escMonitor) }
         escMonitor = nil
+    }
+}
+
+// MARK: - 長押し
+
+// リンクを押さえたまま少し待つと、⌥クリックと同じ覗き窓が開く。
+//
+// ── なぜ JS で拾うのか ──
+// native で mouseDown を見張ると、押された所がリンクかどうかを
+// 後から訊きに行くことになり、指を離した時の click も止められない。
+// ページ側なら、押された要素も、離した時の click も同じ場所で扱える。
+//
+// ── なぜ別の世界か ──
+// ページと同じ世界に口を開けると、ページの JS が postMessage を叩くだけで
+// 利用者の操作なしに覗き窓を開けてしまう (ポップアップ遮断の抜け穴)。
+// 見張りも口も専用の世界に置き、ページからは見えないようにする。
+// DOM とイベントは共有されるので、押す・離す・click はそのまま見える。
+// 加えて native 側でも「今まさに左ボタンが押されている」ことを確かめる。
+//
+// ── 離した時の click ──
+// 覗き窓が開いた後に指を離すと、mouseUp は押された WKWebView に届き、
+// そのままだとリンクの click が走って元のタブまで飛んでしまう。
+// 開いた直後の click を一度だけ、ページより先に握り潰す
+enum PeekLongPress {
+
+    static let world = WKContentWorld.world(name: "SkyscraperPeekPress")
+
+    static let messageHandlerName = "skyscraperPeekPress"
+
+    // 全フレームに仕込む。枠の中のリンクも⌥クリックなら覗けるので揃える
+    static let userScript = WKUserScript(
+        source: source,
+        injectionTime: .atDocumentStart,
+        forMainFrameOnly: false,
+        in: world
+    )
+
+    // 飛び先を取り出す。⌥クリックと同じく http(s) に限る
+    static func parse(_ body: Any) -> String? {
+        guard let dict = body as? [String: Any],
+              let href = dict["href"] as? String,
+              let url = URL(string: href),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else { return nil }
+        return url.absoluteString
+    }
+
+    private static let source = """
+    (() => {
+        if (window.__skyPeekPress) { return; }
+        window.__skyPeekPress = true;
+
+        // 押さえる長さ。短いと普通のクリックを取り違え、長いと待たされる
+        const HOLD_MS = 500;
+        // これ以上動いたら長押しではなく、ドラッグか文字の選択とみなす
+        const SLOP = 5;
+
+        let timer = null;
+        let startX = 0;
+        let startY = 0;
+        // この時刻までに来た click を一度だけ握り潰す
+        let swallowUntil = 0;
+
+        const cancel = () => {
+            if (timer !== null) {
+                clearTimeout(timer);
+                timer = null;
+            }
+        };
+
+        // リンクの拾い方は LinkHover と同じ。
+        // composedPath で Shadow DOM の中も見る
+        const anchorFrom = (event) => {
+            const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
+            for (const node of path) {
+                if (!node || node.nodeType !== 1) { continue; }
+                const tag = (node.tagName || '').toUpperCase();
+                if (tag === 'A' || tag === 'AREA') { return node; }
+            }
+            const target = event.target;
+            return (target && target.closest) ? target.closest('a[href], area[href]') : null;
+        };
+
+        const hrefOf = (el) => {
+            if (!el.hasAttribute || !el.hasAttribute('href')) { return null; }
+            if (typeof el.href === 'string') { return el.href || null; }
+            try {
+                return new URL(el.getAttribute('href'), el.baseURI || document.baseURI).href;
+            } catch (e) {
+                return null;
+            }
+        };
+
+        document.addEventListener('mousedown', (event) => {
+            cancel();
+            // 左ボタンだけ。修飾キー付きはそれぞれの役目 (⌘ = 新規タブ、⌥ = 覗き窓、
+            // ⌃ = 右クリック) があるので邪魔しない
+            if (event.button !== 0) { return; }
+            if (event.metaKey || event.altKey || event.ctrlKey || event.shiftKey) { return; }
+            const anchor = anchorFrom(event);
+            if (!anchor) { return; }
+            startX = event.screenX;
+            startY = event.screenY;
+            timer = setTimeout(() => {
+                timer = null;
+                // 押している間にページが href を書き換えることがある
+                // (検索結果の飛び先の差し替えなど) ので、読むのは満ちた時
+                const href = hrefOf(anchor);
+                if (!href || !/^https?:/i.test(href)) { return; }
+                swallowUntil = Date.now() + 3000;
+                window.webkit?.messageHandlers?.skyscraperPeekPress?.postMessage({ href: href });
+            }, HOLD_MS);
+        }, true);
+
+        document.addEventListener('mousemove', (event) => {
+            if (timer === null) { return; }
+            if (Math.abs(event.screenX - startX) > SLOP
+                || Math.abs(event.screenY - startY) > SLOP) {
+                cancel();
+            }
+        }, true);
+
+        document.addEventListener('mouseup', () => {
+            cancel();
+            // click は mouseup の直後に同じ流れで来る。
+            // 来なかった時 (指が別の要素の上で離れた等) に札が残らないよう、次の番で畳む
+            if (swallowUntil > 0) {
+                setTimeout(() => { swallowUntil = 0; }, 0);
+            }
+        }, true);
+
+        // ページの登録より先に走るよう、window の捕捉段で受ける
+        window.addEventListener('click', (event) => {
+            if (Date.now() >= swallowUntil) { return; }
+            swallowUntil = 0;
+            event.preventDefault();
+            event.stopImmediatePropagation();
+        }, true);
+
+        for (const type of ['dragstart', 'wheel', 'scroll', 'contextmenu', 'blur']) {
+            window.addEventListener(type, cancel, true);
+        }
+        document.addEventListener('visibilitychange', cancel, true);
+    })();
+    """
+}
+
+extension Tab {
+    // 見張りからの知らせ。⌥クリックと同じ連絡先へ回すので、
+    // 覗き窓の中で長押しした時は覗き窓の中で開き直す
+    func handlePeekPress(_ body: Any) {
+        // 本当に押さえている最中か。口はページからは叩けないが、
+        // 指の状態でも裏を取っておく
+        guard NSEvent.pressedMouseButtons & 1 != 0,
+              webView.window?.isKeyWindow == true,
+              let href = PeekLongPress.parse(body) else { return }
+        openPeek?(href)
     }
 }

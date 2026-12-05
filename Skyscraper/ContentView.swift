@@ -992,7 +992,7 @@ final class Tab: NSObject, ObservableObject, Identifiable {
     // ⌘クリックされたリンクを新規タブで開くための連絡先 (TabManager が入れる)
     var openInNewTab: ((String) -> Void)?
 
-    // ⌥クリックされたリンクを覗き窓で開くための連絡先 (TabManager が入れる)。
+    // ⌥クリック (または長押し) されたリンクを覗き窓で開くための連絡先 (TabManager が入れる)。
     // 覗き窓の中で⌥クリックした時は、覗き窓の中で開き直す (Peek.swift)
     var openPeek: ((String) -> Void)?
 
@@ -1810,6 +1810,14 @@ final class Tab: NSObject, ObservableObject, Identifiable {
             WeakScriptMessageHandler(delegate: self),
             name: LinkHover.messageHandlerName
         )
+        // リンクの長押しで覗き窓を開く見張り。
+        // ページから叩けないよう、見張りも口も専用の世界に置く (Peek.swift)
+        webView.configuration.userContentController.addUserScript(PeekLongPress.userScript)
+        webView.configuration.userContentController.add(
+            WeakScriptMessageHandler(delegate: self),
+            contentWorld: PeekLongPress.world,
+            name: PeekLongPress.messageHandlerName
+        )
         // 動画の再生中はスクリーンセーバーと画面のスリープを止める。
         // 受け口はアプリ共通の一人（SleepBlocker.shared）なので、
         // タブが消えても困らない＝弱参照の包みは要らない。詳しくは SleepBlocker.swift
@@ -2601,6 +2609,11 @@ extension Tab: WKScriptMessageHandler {
         // 位置情報の依頼も辞書で届く。こちらも真偽値への変換より先に抜く
         if message.name == GeolocationProvider.messageHandlerName {
             geolocation.handle(message)
+            return
+        }
+        // リンクの長押しも辞書で届く (Peek.swift)
+        if message.name == PeekLongPress.messageHandlerName {
+            handlePeekPress(message.body)
             return
         }
 
