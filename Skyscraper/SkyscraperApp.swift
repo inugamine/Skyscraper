@@ -204,6 +204,13 @@ struct BrowserCommands: Commands {
             }
         }
         CommandGroup(replacing: .printItem) {
+            // 共有 (PageShare.swift)。Safari と同じく印刷の手前に置く。
+            // 共有できないページ (ロビーなど) では押しても何も起きない
+            Button("Share…") {
+                PageShare.share(manager?.selectedTab, in: manager)
+            }
+            .disabled(manager == nil)
+
             Button("Print…") {
                 if let tab = manager?.selectedTab { PageExporter.print(tab) }
             }

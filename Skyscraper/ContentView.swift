@@ -8002,6 +8002,9 @@ struct BrowserPane: View {
         .buttonStyle(.plain)
         .disabled(tab.isHome)
 
+        // 共有ボタン：今のページを共有の盤に渡す (PageShare.swift)
+        PageShareButton(tab: tab, manager: manager)
+
         // ダウンロードの棚を開け閉めする。
         // 今回の起動で何か落としていれば現れる
         if !downloads.items.isEmpty {
