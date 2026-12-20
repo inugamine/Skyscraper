@@ -7,6 +7,24 @@
     <language>en</language>
 
     <item>
+      <title>Version 1.45</title>
+      <pubDate>Sun, 20 Dec 2026 13:01:11 +0900</pubDate>
+      <sparkle:version>45</sparkle:version>
+      <sparkle:shortVersionString>1.45</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>26.5</sparkle:minimumSystemVersion>
+      <description><![CDATA[
+        <h2>Skyscraper 1.45</h2>
+        <ul>
+          <li>共有ボタンを実装しました。Twitter(自称: X) や Bluesky へのページの共有ができます。</li>
+          <li>We've added a share button. You can now share pages on Twitter (aka X) and Bluesky.</li>
+        </ul>
+      ]]></description>
+      <enclosure
+        url="https://github.com/inugamine/Skyscraper/releases/download/v1.45/Skyscraper-1.45.zip"
+        sparkle:edSignature="vr7g486BCIA7laMtpebv/BRz9dDDVh3eVqqQIfK2IfA71ohg+X3uS+hTIGJ0d7yoh9++f6BvIjMzKtwOM9QOBQ=="
+        length="14027742"
+        type="application/octet-stream" />
+    </item>    <item>
       <title>Version 1.44</title>
       <pubDate>Sat, 05 Dec 2026 15:44:52 +0900</pubDate>
       <sparkle:version>44</sparkle:version>
